@@ -1,0 +1,9 @@
+.venv/
+.musik/
+__pycache__/
+response.mp3
+*.log
+sprachlog.txt
+config.json
+*.env
+models/
