@@ -310,7 +310,7 @@ def make_listbox_with_scrollbar(
 
 
 class ActivityMonitorWindow:
-    """HUD-Oberfläche im Anthrazit-, Rot- und Dunkelblau-Design mit animierten Audio-/Sprachwellen."""
+    """HUD-Oberfläche im Anthrazit-, Rot- und Dunkelblau-Design mit Input-/Output-Audiowellen und Wakeword-Indikator."""
 
     PHASES = ["LAUSCHEN", "VERSTEHEN", "AGENT / AKTION", "AUSGABE"]
 
@@ -329,15 +329,27 @@ class ActivityMonitorWindow:
         self._wave_color = HUD_RED_BRIGHT
         self._pulse_speed = 1.0
         self._active_phase_key = "LAUSCHEN"
+
+        # Output-/System-Welle
         self._speaking_active = False
         self._voice_amp_target = 6.0
         self._voice_amp_current = 6.0
+
+        # User-Input-Audiowelle
+        self._input_active = False
+        self._input_amp_target = 4.0
+        self._input_amp_current = 4.0
+
+        # Wakeword-Zustand: False = muss noch gesagt werden, True = wurde erkannt
+        self._wakeword_detected = False
+        self._wakeword_label = "WAKEWORD NÖTIG (BITTE SAGEN)"
+
         self._anim_after_id: Optional[str] = None
 
         self.window = create_toplevel(
             parent,
             title="A.E.G.I.S. // ANTHRACITE-CRIMSON-NAVY HUD",
-            geometry="920x640",
+            geometry="940x660",
         )
         self.window.protocol("WM_DELETE_WINDOW", self._on_close)
 
@@ -362,7 +374,17 @@ class ActivityMonitorWindow:
             text_color=HUD_BLUE_SOFT,
             bg_color=HUD_PANEL_ALT,
         )
-        self.agent_badge.pack(side=tk.LEFT, padx=8, pady=10)
+        self.agent_badge.pack(side=tk.LEFT, padx=6, pady=10)
+
+        self.wakeword_badge = make_label(
+            top_bar,
+            text="◉ WAKEWORD NÖTIG",
+            font_size=10,
+            bold=True,
+            text_color=HUD_RED_BRIGHT,
+            bg_color=HUD_RED_DARK,
+        )
+        self.wakeword_badge.pack(side=tk.LEFT, padx=6, pady=10)
 
         self.mode_badge = make_label(
             top_bar,
@@ -382,8 +404,8 @@ class ActivityMonitorWindow:
 
         self.hud_canvas = tk.Canvas(
             deck_inner,
-            width=300,
-            height=116,
+            width=330,
+            height=136,
             bg=HUD_PANEL_ALT,
             highlightbackground=HUD_BORDER,
             highlightthickness=1,
@@ -392,6 +414,28 @@ class ActivityMonitorWindow:
 
         status_col = tk.Frame(deck_inner, bg=HUD_PANEL)
         status_col.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+
+        ww_banner_row = tk.Frame(status_col, bg=HUD_PANEL)
+        ww_banner_row.pack(fill=tk.X, pady=(0, 4))
+
+        make_label(
+            ww_banner_row,
+            text="WAKEWORD-STATUS:",
+            font_size=9,
+            bold=True,
+            text_color=HUD_MUTED,
+            bg_color=HUD_PANEL,
+        ).pack(side=tk.LEFT, padx=(0, 8))
+
+        self.wakeword_status_label = make_label(
+            ww_banner_row,
+            text="● WAKEWORD NOCH NICHT GESAGT — BITTE WAKEWORD SPRECHEN",
+            font_size=10,
+            bold=True,
+            text_color=HUD_RED_BRIGHT,
+            bg_color=HUD_RED_DARK,
+        )
+        self.wakeword_status_label.pack(side=tk.LEFT)
 
         make_label(
             status_col,
@@ -541,10 +585,11 @@ class ActivityMonitorWindow:
         ).pack(side=tk.RIGHT, padx=(6, 12), pady=10)
 
         self.refresh_agent_badge()
+        self.set_wakeword_state(False)
         self.set_state(
             badge="BEREIT",
             activity="Neural-Kern initialisiert",
-            detail="HUD aktiv – warte auf Eingabe.",
+            detail="Wakeword noch nicht erkannt – bitte Wakeword sprechen.",
             phase="Lauschen",
         )
         self._animate_hud()
@@ -558,21 +603,93 @@ class ActivityMonitorWindow:
         except Exception:
             pass
 
+    def set_wakeword_state(self, detected: bool, label: str = "") -> None:
+        """Setzt den klaren Wakeword-Indikator: erkannt vs. muss noch gesagt werden."""
+        self._wakeword_detected = bool(detected)
+        if detected:
+            badge_txt = f"✔ {label.strip().upper()}" if label.strip() else "✔ WAKEWORD ERKANNT"
+            banner_txt = (
+                f"● WAKEWORD ERKANNT ({label.strip()}) — BEFEHL / ANFRAGE AKTIV"
+                if label.strip()
+                else "● WAKEWORD ERKANNT — BEFEHL / ANFRAGE JETZT EINSPROCHEN"
+            )
+            badge_fg = HUD_BLUE_SOFT
+            badge_bg = HUD_NAVY
+            banner_fg = HUD_BLUE_SOFT
+            banner_bg = HUD_NAVY
+        else:
+            badge_txt = f"◉ {label.strip().upper()}" if label.strip() else "◉ WAKEWORD NÖTIG"
+            banner_txt = (
+                f"● {label.strip()} — BITTE WAKEWORD SAGEN"
+                if label.strip()
+                else "● WAKEWORD NOCH NICHT GESAGT — BITTE WAKEWORD SPRECHEN"
+            )
+            badge_fg = HUD_RED_BRIGHT
+            badge_bg = HUD_RED_DARK
+            banner_fg = HUD_RED_BRIGHT
+            banner_bg = HUD_RED_DARK
+
+        self._wakeword_label = banner_txt
+        try:
+            self.wakeword_badge.configure(
+                text=badge_txt, text_color=badge_fg, bg_color=badge_bg
+            )
+        except Exception:
+            try:
+                self.wakeword_badge.configure(text=badge_txt, fg=badge_fg, bg=badge_bg)
+            except Exception:
+                pass
+        try:
+            self.wakeword_status_label.configure(
+                text=banner_txt, text_color=banner_fg, bg_color=banner_bg
+            )
+        except Exception:
+            try:
+                self.wakeword_status_label.configure(
+                    text=banner_txt, fg=banner_fg, bg=banner_bg
+                )
+            except Exception:
+                pass
+
     def set_speaking_active(self, active: bool) -> None:
-        """Aktiviert oder dämpft die schwingenden Audio-/Sprachwellen."""
+        """Aktiviert oder dämpft die Ausgabe-/System-Audiowellen."""
         self._speaking_active = bool(active)
-        self._voice_amp_target = 26.0 if self._speaking_active else 5.0
+        self._voice_amp_target = 22.0 if self._speaking_active else 4.0
+
+    def set_input_active(self, active: bool, level: Optional[float] = None) -> None:
+        """Aktiviert oder steuert die User-Input-Audiowellen, damit ankommender Input sichtbar wird."""
+        self._input_active = bool(active)
+        if level is not None:
+            clamped = max(0.0, min(1.0, float(level)))
+            self._input_amp_target = 3.0 + clamped * 22.0
+        else:
+            self._input_amp_target = 21.0 if self._input_active else 3.0
+
+    def pulse_input(self, level: float = 0.85) -> None:
+        """Kurzer Ausschlag der User-Input-Welle bei erkanntem Sprach-/Text-Input."""
+        self.set_input_active(True, level=level)
+        try:
+            self.window.after(650, lambda: self.set_input_active(False))
+        except Exception:
+            pass
 
     def _animate_hud(self) -> None:
         if shutdown_event.is_set():
             return
         try:
             if self.window.winfo_exists():
-                speed_mult = 1.65 if self._speaking_active else 1.0
+                speed_mult = (
+                    1.75
+                    if (self._speaking_active or self._input_active)
+                    else 1.0
+                )
                 self._anim_phase += 0.16 * self._pulse_speed * speed_mult
                 self._voice_amp_current += (
                     self._voice_amp_target - self._voice_amp_current
                 ) * 0.25
+                self._input_amp_current += (
+                    self._input_amp_target - self._input_amp_current
+                ) * 0.30
                 self._draw_visualizer()
                 self._anim_after_id = self.window.after(40, self._animate_hud)
         except Exception:
@@ -581,35 +698,36 @@ class ActivityMonitorWindow:
     def _draw_visualizer(self) -> None:
         c = self.hud_canvas
         c.delete("all")
-        w = 300
-        h = 116
-        mid_y = h // 2
+        w = 330
+        h = 136
 
-        for gx in range(0, w + 1, 26):
+        for gx in range(0, w + 1, 28):
             c.create_line(gx, 0, gx, h, fill="#162233", width=1)
         for gy in range(0, h + 1, 22):
             c.create_line(0, gy, w, gy, fill="#162233", width=1)
 
-        c.create_line(
-            82,
-            mid_y,
-            w - 10,
-            mid_y,
-            fill="#243852",
-            width=1,
-            dash=(3, 4),
-        )
+        # Oberer Bereich: USER INPUT Audiowelle (IN)
+        in_mid_y = 38
+        # Unterer Bereich: SYSTEM / TTS Audiowelle (OUT)
+        out_mid_y = 98
 
-        cx, cy = 44, mid_y
-        core_pulse = 1.4 if self._speaking_active else 1.0
-        radius = 17 + (6 if self._speaking_active else 4) * math.sin(
+        # Trennlinie zwischen Input- und Output-Welle
+        c.create_line(8, 68, w - 8, 68, fill="#243852", width=1)
+
+        # Linker Wakeword-/Core-Indikator im Canvas
+        cx, cy = 38, 68
+        ww_color = HUD_BLUE_SOFT if self._wakeword_detected else HUD_RED_BRIGHT
+        core_pulse = (
+            1.4 if (self._speaking_active or self._input_active) else 1.0
+        )
+        radius = 18 + (5 if self._wakeword_detected else 3) * math.sin(
             self._anim_phase * 1.4 * core_pulse
         )
         c.create_oval(
-            cx - radius - 6,
-            cy - radius - 6,
-            cx + radius + 6,
-            cy + radius + 6,
+            cx - radius - 5,
+            cy - radius - 5,
+            cx + radius + 5,
+            cy + radius + 5,
             outline=HUD_NAVY,
             width=1,
         )
@@ -618,96 +736,111 @@ class ActivityMonitorWindow:
             cy - radius,
             cx + radius,
             cy + radius,
-            outline=self._wave_color,
+            outline=ww_color,
             width=2,
         )
-        c.create_oval(
-            cx - 5,
-            cy - 5,
-            cx + 5,
-            cy + 5,
-            fill=self._wave_color,
-            outline="",
+        c.create_text(
+            cx,
+            cy,
+            text="WW ✓" if self._wakeword_detected else "WW ?",
+            fill=ww_color,
+            font=("DejaVu Sans Mono", 7, "bold"),
         )
 
-        start_x = 82
-        end_x = w - 10
-        base_amp = (
-            28
-            if self._active_phase_key in ("AGENT / AKTION", "AUSGABE")
-            else 15
-        )
-        amp_scale = max(base_amp, self._voice_amp_current)
+        wave_start_x = 74
+        wave_end_x = w - 10
+        span = max(1, wave_end_x - wave_start_x)
 
-        bar_count = 18
-        span = max(1, end_x - start_x)
-        for b_idx in range(bar_count):
-            frac = (b_idx + 0.5) / bar_count
-            bx = start_x + frac * span
-            window_env = math.sin(frac * math.pi) ** 1.2
-            mod = 0.45 + 0.55 * abs(
-                math.sin(self._anim_phase * 2.4 + b_idx * 0.65)
+        # Beschriftungen IN / OUT
+        c.create_text(
+            wave_start_x + 14,
+            12,
+            text="IN (USER)",
+            fill=HUD_BLUE_SOFT if self._input_active else HUD_MUTED,
+            font=("DejaVu Sans Mono", 7, "bold"),
+            anchor=tk.W,
+        )
+        c.create_text(
+            wave_start_x + 14,
+            76,
+            text="OUT (KI/TTS)",
+            fill=HUD_RED_BRIGHT if self._speaking_active else HUD_MUTED,
+            font=("DejaVu Sans Mono", 7, "bold"),
+            anchor=tk.W,
+        )
+
+        # 1) User-Input-Audiowelle (Dunkelblau / Hellblau)
+        in_amp = max(3.0, self._input_amp_current)
+        in_pts_1: List[float] = []
+        in_pts_2: List[float] = []
+        for x in range(wave_start_x, wave_end_x + 1, 3):
+            rel = (x - wave_start_x) / span
+            env = math.sin(rel * math.pi) ** 1.15
+            voice_mod = 0.65 + 0.35 * math.sin(rel * 9.0 - self._anim_phase * 2.6)
+            y_in_1 = (
+                in_mid_y
+                + env * voice_mod * in_amp * math.sin(rel * 14.0 - self._anim_phase * 3.1)
             )
-            bar_h = max(3.0, amp_scale * 0.72 * window_env * mod)
+            y_in_2 = (
+                in_mid_y
+                + env * (in_amp * 0.55) * math.cos(rel * 20.0 + self._anim_phase * 2.2)
+            )
+            in_pts_1.extend([float(x), float(y_in_1)])
+            in_pts_2.extend([float(x), float(y_in_2)])
+
+        if len(in_pts_2) >= 4:
             c.create_line(
-                bx,
-                mid_y - bar_h,
-                bx,
-                mid_y + bar_h,
-                fill="#1b3554",
+                in_pts_2,
+                fill=HUD_NAVY_BRIGHT if self._input_active else "#243b5a",
+                width=1,
+                smooth=True,
+            )
+        if len(in_pts_1) >= 4:
+            c.create_line(
+                in_pts_1,
+                fill=HUD_BLUE_SOFT if self._input_active else "#3b6998",
                 width=2,
+                smooth=True,
             )
 
-        points_primary: List[float] = []
-        points_secondary: List[float] = []
-        points_harmonic: List[float] = []
-        for x in range(start_x, end_x + 1, 3):
-            rel = (x - start_x) / span
-            envelope = math.sin(rel * math.pi) ** 1.15
-            syllable_mod = 0.72 + 0.28 * math.sin(
-                rel * 7.5 - self._anim_phase * 1.3
-            )
-            y1 = (
-                mid_y
-                + envelope
+        # 2) Output-/System-Audiowelle (Rot / Dunkelrot)
+        base_out_amp = (
+            22 if self._active_phase_key in ("AGENT / AKTION", "AUSGABE") else 10
+        )
+        out_amp = max(base_out_amp, self._voice_amp_current)
+        out_pts_1: List[float] = []
+        out_pts_2: List[float] = []
+        for x in range(wave_start_x, wave_end_x + 1, 3):
+            rel = (x - wave_start_x) / span
+            env = math.sin(rel * math.pi) ** 1.15
+            syllable_mod = 0.7 + 0.3 * math.sin(rel * 8.0 - self._anim_phase * 1.5)
+            y_out_1 = (
+                out_mid_y
+                + env
                 * syllable_mod
-                * amp_scale
-                * math.sin(rel * 11.0 - self._anim_phase * 2.3)
+                * out_amp
+                * math.sin(rel * 11.0 - self._anim_phase * 2.2)
             )
-            y2 = (
-                mid_y
-                + envelope
-                * (amp_scale * 0.68)
-                * math.cos(rel * 15.0 + self._anim_phase * 1.8)
+            y_out_2 = (
+                out_mid_y
+                + env
+                * (out_amp * 0.62)
+                * math.cos(rel * 16.0 + self._anim_phase * 1.7)
             )
-            y3 = (
-                mid_y
-                + envelope
-                * (amp_scale * 0.42)
-                * math.sin(rel * 22.0 - self._anim_phase * 3.1)
-            )
-            points_primary.extend([float(x), float(y1)])
-            points_secondary.extend([float(x), float(y2)])
-            points_harmonic.extend([float(x), float(y3)])
+            out_pts_1.extend([float(x), float(y_out_1)])
+            out_pts_2.extend([float(x), float(y_out_2)])
 
-        if len(points_harmonic) >= 4:
+        if len(out_pts_2) >= 4:
             c.create_line(
-                points_harmonic,
-                fill=HUD_BLUE_SOFT if self._speaking_active else "#2a4d75",
+                out_pts_2,
+                fill=HUD_RED if self._speaking_active else HUD_RED_DARK,
                 width=1,
                 smooth=True,
             )
-        if len(points_secondary) >= 4:
+        if len(out_pts_1) >= 4:
             c.create_line(
-                points_secondary,
-                fill=HUD_RED,
-                width=1,
-                smooth=True,
-            )
-        if len(points_primary) >= 4:
-            c.create_line(
-                points_primary,
-                fill=self._wave_color,
+                out_pts_1,
+                fill=self._wave_color if self._speaking_active else "#9f1239",
                 width=2,
                 smooth=True,
             )
@@ -781,16 +914,28 @@ class ActivityMonitorWindow:
             if norm_phase and norm_phase in self.phase_labels:
                 self._highlight_phase(norm_phase)
 
+            # Wakeword-Indikator anhand des Zustands automatisch nachführen
+            lower_all = f"{activity} {detail}".lower()
+            if upper_badge in {"WAKEWORD", "VERSTEHEN", "AI-AGENT", "KI-ROUTER", "REZEPTE"}:
+                self.set_wakeword_state(True)
+            elif upper_badge in {"GESTOPPT", "BEREIT"} or (
+                upper_badge == "LAUSCHE" and ("wakeword" in lower_all or "warte" in lower_all)
+            ):
+                self.set_wakeword_state(False)
+
+            # Input-/Output-Wellen steuern
+            if upper_badge in {"LAUSCHE", "VERSTEHEN"}:
+                self.set_input_active(True)
+            elif upper_badge in {"GESTOPPT", "BEREIT", "UNBEKANNT", "WARTE"}:
+                self.set_input_active(False)
+
             speaking_states = {
-                "LAUSCHE",
-                "WAKEWORD",
-                "VERSTEHEN",
                 "REZEPTE",
                 "AI-AGENT",
                 "KI-ROUTER",
                 "AUSGABE",
             }
-            quiet_states = {"GESTOPPT", "BEREIT", "UNBEKANNT", "WARTE"}
+            quiet_states = {"GESTOPPT", "BEREIT", "UNBEKANNT", "WARTE", "LAUSCHE"}
             if upper_badge in quiet_states:
                 self.set_speaking_active(False)
             elif upper_badge in speaking_states:
