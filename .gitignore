@@ -8,3 +8,4 @@ config.json
 *.env
 models/
 agent.md
+agent.md
