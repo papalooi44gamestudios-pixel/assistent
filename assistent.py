@@ -32,6 +32,7 @@ from config_manager import (
     load_config,
     log,
     read_stdin_line,
+    save_config,
     shutdown_event,
     stop_proc,
 )
@@ -45,6 +46,11 @@ from gui_manager import (
 )
 from ollama_modul import OllamaModule, ask_ollama
 from rezepte import format_rezept, get_rezept_zutaten, get_rezepte, ist_zahl
+from trigger_ai_router import (
+    build_full_trigger_catalog,
+    find_direct_trigger,
+    resolve_input_with_ai,
+)
 from vosk_speech import (
     build_command_grammar,
     build_wakeword_grammar,
@@ -132,6 +138,11 @@ def report_response(response_text: str) -> None:
         gui_queue.put(("response_update", response_text))
 
 
+def set_wave_active(active: bool) -> None:
+    """Steuert die animierten Wellen im HUD-Fenster."""
+    gui_queue.put(("wave_state", bool(active)))
+
+
 def reload_config() -> None:
     """Lädt die Konfiguration und agent.md neu."""
     global DEBUG, TTS_ENABLED, LOGGING_ENABLED
@@ -170,6 +181,37 @@ def start_program(cmd: str) -> bool:
         return False
 
 
+def speak_with_wave(text: str) -> None:
+    """Spricht Text über TTS und lässt die GUI-Wellen während der Ausgabe schwingen."""
+    if not text:
+        return
+    set_wave_active(True)
+    try:
+        speak(
+            text,
+            tts_enabled=TTS_ENABLED,
+            logging_enabled=LOGGING_ENABLED,
+        )
+    finally:
+        set_wave_active(False)
+
+
+def stop_everything_now(trigger_label: str = "stopp") -> bool:
+    """Stoppt Medien (Musik/Podcast) und TTS komplett ohne nächsten Titel zu starten."""
+    media_stopped = stop_media(logging_enabled=LOGGING_ENABLED)
+    stop_tts(logging_enabled=LOGGING_ENABLED)
+    set_wave_active(False)
+    report_status(
+        badge="Gestoppt",
+        activity="Musik/Medien & Sprachausgabe gestoppt"
+        if media_stopped
+        else "Sprachausgabe gestoppt",
+        detail=f"Komplett angehalten ({trigger_label})",
+        phase="Ausgabe",
+    )
+    return True
+
+
 def read_recipe_aloud(rezept_data: Optional[Dict[str, Any]]) -> None:
     """Liest ein Rezept laut vor."""
     rezept_name = rezept_data.get("name", "") if rezept_data else ""
@@ -183,39 +225,23 @@ def read_recipe_aloud(rezept_data: Optional[Dict[str, Any]]) -> None:
         log("Kein gültiges Rezept zum Vorlesen vorhanden.", enabled=LOGGING_ENABLED)
         return
 
-    speak(
-        f"Das Rezept für {rezept_data['name']}.",
-        tts_enabled=TTS_ENABLED,
-        logging_enabled=LOGGING_ENABLED,
-    )
+    speak_with_wave(f"Das Rezept für {rezept_data['name']}.")
     time.sleep(0.5)
 
-    speak(
-        "Die Zutaten sind:",
-        tts_enabled=TTS_ENABLED,
-        logging_enabled=LOGGING_ENABLED,
-    )
+    speak_with_wave("Die Zutaten sind:")
     time.sleep(0.5)
     for zutat in rezept_data.get("zutaten", []):
         if shutdown_event.is_set():
             return
-        speak(zutat, tts_enabled=TTS_ENABLED, logging_enabled=LOGGING_ENABLED)
+        speak_with_wave(zutat)
         time.sleep(1.0)
 
-    speak(
-        "Die Zubereitung:",
-        tts_enabled=TTS_ENABLED,
-        logging_enabled=LOGGING_ENABLED,
-    )
+    speak_with_wave("Die Zubereitung:")
     time.sleep(0.5)
     for i, schritt in enumerate(rezept_data.get("zubereitung", []), 1):
         if shutdown_event.is_set():
             return
-        speak(
-            f"Schritt {i}: {schritt}",
-            tts_enabled=TTS_ENABLED,
-            logging_enabled=LOGGING_ENABLED,
-        )
+        speak_with_wave(f"Schritt {i}: {schritt}")
         time.sleep(1.5)
 
     report_status(
@@ -236,11 +262,7 @@ def show_rezept_by_speech() -> bool:
     )
     rezepte_list = get_rezepte()
     if not rezepte_list:
-        speak(
-            "Es sind keine Rezepte verfügbar.",
-            tts_enabled=TTS_ENABLED,
-            logging_enabled=LOGGING_ENABLED,
-        )
+        speak_with_wave("Es sind keine Rezepte verfügbar.")
         return False
 
     zahlworte = {
@@ -277,20 +299,12 @@ def show_rezept_by_speech() -> bool:
                 return int(float(word))
         return None
 
-    speak(
-        "Welches Rezept möchtest du sehen?",
-        tts_enabled=TTS_ENABLED,
-        logging_enabled=LOGGING_ENABLED,
-    )
+    speak_with_wave("Welches Rezept möchtest du sehen?")
     time.sleep(0.2)
     for i, rezept in enumerate(rezepte_list, 1):
         if shutdown_event.is_set():
             return False
-        speak(
-            f"Nummer {i}: {rezept}",
-            tts_enabled=TTS_ENABLED,
-            logging_enabled=LOGGING_ENABLED,
-        )
+        speak_with_wave(f"Nummer {i}: {rezept}")
         time.sleep(0.4)
 
     rezept_input = ""
@@ -308,18 +322,20 @@ def show_rezept_by_speech() -> bool:
             )
             return False
         log("Sag die Rezept-Nummer:", enabled=LOGGING_ENABLED)
-        rec_rezept = vosk.KaldiRecognizer(model_en, 16000)
-        rezept_input = recognize_short_speech(
-            rec_rezept, duration_sec=5, logging_enabled=LOGGING_ENABLED
-        )
+        set_wave_active(True)
+        try:
+            rec_rezept = vosk.KaldiRecognizer(model_en, 16000)
+            rezept_input = recognize_short_speech(
+                rec_rezept, duration_sec=5, logging_enabled=LOGGING_ENABLED
+            )
+        finally:
+            set_wave_active(False)
 
     idx = extract_number(rezept_input)
     if idx is None or idx < 1 or idx > len(rezepte_list):
         log("Ungültige Rezeptnummer erkannt.", enabled=LOGGING_ENABLED)
-        speak(
-            "Ich habe die Rezeptnummer nicht verstanden. Bitte versuche es erneut.",
-            tts_enabled=TTS_ENABLED,
-            logging_enabled=LOGGING_ENABLED,
+        speak_with_wave(
+            "Ich habe die Rezeptnummer nicht verstanden. Bitte versuche es erneut."
         )
         return False
 
@@ -330,17 +346,9 @@ def show_rezept_by_speech() -> bool:
         detail="Frage Portionenzahl ab...",
         phase="Verstehen",
     )
-    speak(
-        f"Rezept {found_rezept} ausgewählt.",
-        tts_enabled=TTS_ENABLED,
-        logging_enabled=LOGGING_ENABLED,
-    )
+    speak_with_wave(f"Rezept {found_rezept} ausgewählt.")
 
-    speak(
-        "Wie viele Portionen?",
-        tts_enabled=TTS_ENABLED,
-        logging_enabled=LOGGING_ENABLED,
-    )
+    speak_with_wave("Wie viele Portionen?")
     menge_input = ""
     if DEBUG:
         while not shutdown_event.is_set():
@@ -351,10 +359,14 @@ def show_rezept_by_speech() -> bool:
     else:
         if model_en is not None:
             log("Sag die Menge:", enabled=LOGGING_ENABLED)
-            rec_menge = vosk.KaldiRecognizer(model_en, 16000)
-            menge_input = recognize_short_speech(
-                rec_menge, duration_sec=5, logging_enabled=LOGGING_ENABLED
-            )
+            set_wave_active(True)
+            try:
+                rec_menge = vosk.KaldiRecognizer(model_en, 16000)
+                menge_input = recognize_short_speech(
+                    rec_menge, duration_sec=5, logging_enabled=LOGGING_ENABLED
+                )
+            finally:
+                set_wave_active(False)
 
     menge = "1"
     if menge_input and "ok" not in menge_input:
@@ -363,11 +375,7 @@ def show_rezept_by_speech() -> bool:
             menge = str(num)
 
     log(f"Menge: {menge}", enabled=LOGGING_ENABLED)
-    speak(
-        f"{menge} Portionen.",
-        tts_enabled=TTS_ENABLED,
-        logging_enabled=LOGGING_ENABLED,
-    )
+    speak_with_wave(f"{menge} Portionen.")
 
     rezept_data = get_rezept_zutaten(found_rezept, menge)
     if not rezept_data:
@@ -375,22 +383,14 @@ def show_rezept_by_speech() -> bool:
             f"Rezeptdaten konnten nicht geladen werden: {found_rezept}",
             enabled=LOGGING_ENABLED,
         )
-        speak(
-            "Das Rezept konnte nicht geladen werden.",
-            tts_enabled=TTS_ENABLED,
-            logging_enabled=LOGGING_ENABLED,
-        )
+        speak_with_wave("Das Rezept konnte nicht geladen werden.")
         return False
 
     result_text = format_rezept(rezept_data)
     report_response(result_text)
     gui_queue.put(("show_rezept_result", found_rezept, result_text))
 
-    speak(
-        "Möchtest du, dass ich das Rezept vorlese?",
-        tts_enabled=TTS_ENABLED,
-        logging_enabled=LOGGING_ENABLED,
-    )
+    speak_with_wave("Möchtest du, dass ich das Rezept vorlese?")
     read_aloud_input = ""
     if DEBUG:
         while not shutdown_event.is_set():
@@ -401,16 +401,20 @@ def show_rezept_by_speech() -> bool:
     else:
         if model_en is not None:
             log("Sag 'ja' zum Vorlesen oder warte.", enabled=LOGGING_ENABLED)
-            rec_read = vosk.KaldiRecognizer(model_en, 16000)
-            read_aloud_input = recognize_short_speech(
-                rec_read, duration_sec=4, logging_enabled=LOGGING_ENABLED
-            )
+            set_wave_active(True)
+            try:
+                rec_read = vosk.KaldiRecognizer(model_en, 16000)
+                read_aloud_input = recognize_short_speech(
+                    rec_read, duration_sec=4, logging_enabled=LOGGING_ENABLED
+                )
+            finally:
+                set_wave_active(False)
 
     if "ja" in read_aloud_input or "yes" in read_aloud_input:
         read_recipe_aloud(rezept_data)
     else:
         log("Rezept wird nicht vorgelesen.", enabled=LOGGING_ENABLED)
-        speak("Okay.", tts_enabled=TTS_ENABLED, logging_enabled=LOGGING_ENABLED)
+        speak_with_wave("Okay.")
 
     report_status(
         badge="Bereit",
@@ -419,6 +423,108 @@ def show_rezept_by_speech() -> bool:
         phase="Lauschen",
     )
     return True
+
+
+def execute_catalog_trigger(
+    trigger: str, entry: Dict[str, str], via_ai: bool = False
+) -> bool:
+    """Führt den zum Trigger gehörenden Befehl oder die eingebaute Reaktion aus."""
+    global llm_mode_active
+    action = entry.get("action", "")
+    reaction = entry.get("reaction", "")
+    badge_label = "KI-Trigger" if via_ai else "Trigger"
+
+    if action == "stop_media_and_tts":
+        return stop_everything_now(trigger_label=trigger)
+
+    if action == "play_random_music":
+        report_status(
+            badge=badge_label,
+            activity="Starte zufällige Musik",
+            detail=f"Trigger: {trigger}",
+            phase="Agent / Aktion",
+        )
+        return bool(play_random_music(load_config, logging_enabled=LOGGING_ENABLED))
+
+    if action == "next_track_or_episode":
+        if stop_media(logging_enabled=LOGGING_ENABLED):
+            if current_playback_type == "music":
+                report_status(
+                    badge=badge_label,
+                    activity="Wechsle auf nächsten Titel",
+                    detail=f"Trigger: {trigger}",
+                    phase="Agent / Aktion",
+                )
+                return bool(
+                    play_random_music(load_config, logging_enabled=LOGGING_ENABLED)
+                )
+            if current_playback_type == "podcast":
+                report_status(
+                    badge=badge_label,
+                    activity="Wechsle auf nächste Folge",
+                    detail=f"Trigger: {trigger}",
+                    phase="Agent / Aktion",
+                )
+                return bool(
+                    play_random_podcast(logging_enabled=LOGGING_ENABLED)
+                )
+        return True
+
+    if action == "play_random_podcast":
+        report_status(
+            badge=badge_label,
+            activity="Starte zufälligen Podcast",
+            detail=f"Trigger: {trigger}",
+            phase="Agent / Aktion",
+        )
+        return bool(play_random_podcast(logging_enabled=LOGGING_ENABLED))
+
+    if action == "show_rezept_by_speech":
+        log("Rezeptauswahl gestartet", enabled=LOGGING_ENABLED)
+        return bool(show_rezept_by_speech())
+
+    if action == "read_random_recipe_aloud":
+        report_status(
+            badge=badge_label,
+            activity="Wähle zufälliges Rezept",
+            detail=f"Trigger: {trigger}",
+            phase="Agent / Aktion",
+        )
+        rezepte_list = get_rezepte()
+        if not rezepte_list:
+            speak_with_wave("Es sind keine Rezepte verfügbar.")
+            return True
+        random_rezept = random.choice(rezepte_list)
+        rezept_data = get_rezept_zutaten(random_rezept, "1")
+        read_recipe_aloud(rezept_data)
+        return True
+
+    if action == "activate_ai_agent_mode":
+        load_agent_instructions(AGENT_FILE)
+        llm_mode_active = True
+        msg = f"AI-Agent ({ollama_bot.model}) mit {os.path.basename(AGENT_FILE)} aktiviert."
+        report_response(msg)
+        report_status(
+            badge="AI-Agent",
+            activity="AI-Agent aktiviert",
+            detail=f"Modell: {ollama_bot.model} | Trigger: {trigger}",
+            phase="Agent / Aktion",
+        )
+        speak_with_wave("Lokaler AI-Agent aktiviert.")
+        return True
+
+    report_status(
+        badge=badge_label,
+        activity=f"Starte '{action}'",
+        detail=f"Trigger: {trigger} ({reaction})",
+        phase="Agent / Aktion",
+    )
+    started = start_program(action)
+    if started and via_ai:
+        msg = f"Trigger '{trigger}' ausgeführt."
+        report_response(msg)
+        speak_with_wave(msg)
+    return started
 
 
 def process_command(cmd_text: str) -> None:
@@ -448,11 +554,7 @@ def process_command(cmd_text: str) -> None:
                 detail="Zurück im Standardmodus",
                 phase="Ausgabe",
             )
-            speak(
-                msg,
-                tts_enabled=TTS_ENABLED,
-                logging_enabled=LOGGING_ENABLED,
-            )
+            speak_with_wave(msg)
             found = True
         else:
             load_agent_instructions(AGENT_FILE)
@@ -472,11 +574,7 @@ def process_command(cmd_text: str) -> None:
                 detail="Sprachausgabe & Anzeige aktiv",
                 phase="Ausgabe",
             )
-            speak(
-                llm_response,
-                tts_enabled=TTS_ENABLED,
-                logging_enabled=LOGGING_ENABLED,
-            )
+            speak_with_wave(llm_response)
             report_status(
                 badge="AI-Agent",
                 activity="Bereit für nächste Frage",
@@ -485,162 +583,50 @@ def process_command(cmd_text: str) -> None:
             )
             found = True
     else:
-        if "ki" in cmd_text or "ollama" in cmd_text:
+        config = load_config()
+        catalog = build_full_trigger_catalog(config, extra_commands=befehle)
+        direct_trigger = find_direct_trigger(cmd_text, catalog)
+
+        if direct_trigger is not None:
+            found = bool(
+                execute_catalog_trigger(
+                    direct_trigger, catalog[direct_trigger], via_ai=False
+                )
+            )
+        else:
             load_agent_instructions(AGENT_FILE)
-            llm_mode_active = True
-            msg = f"AI-Agent ({ollama_bot.model}) mit {os.path.basename(AGENT_FILE)} aktiviert."
-            report_response(msg)
             report_status(
-                badge="AI-Agent",
-                activity="AI-Agent aktiviert",
-                detail=f"Modell: {ollama_bot.model} | Anweisungen aus {os.path.basename(AGENT_FILE)}",
+                badge="KI-Router",
+                activity=f"Sende vollständige Triggerliste an {ollama_bot.model}...",
+                detail=f"Eingabe: '{cmd_text}'",
                 phase="Agent / Aktion",
             )
-            speak(
-                "Lokaler AI-Agent aktiviert.",
-                tts_enabled=TTS_ENABLED,
+            outcome = resolve_input_with_ai(
+                user_text=cmd_text,
+                execute_trigger=lambda trig, entry: execute_catalog_trigger(
+                    trig, entry, via_ai=True
+                ),
+                config=config,
+                extra_commands=befehle,
                 logging_enabled=LOGGING_ENABLED,
             )
-            found = True
-
-        elif "stopp" in cmd_text or "stop" in cmd_text or "ende" in cmd_text:
-            media_stopped = stop_media(logging_enabled=LOGGING_ENABLED)
-            stop_tts(logging_enabled=LOGGING_ENABLED)
-            report_status(
-                badge="Gestoppt",
-                activity="Medien & Sprachausgabe gestoppt"
-                if media_stopped
-                else "Sprachausgabe gestoppt",
-                detail="Wiedergabe beendet",
-                phase="Ausgabe",
-            )
-            found = True
-
-        elif "next" in cmd_text or "nächsten" in cmd_text or "nächster" in cmd_text:
-            if stop_media(logging_enabled=LOGGING_ENABLED):
-                if current_playback_type == "music":
-                    report_status(
-                        badge="Musik",
-                        activity="Wechsle auf nächsten Titel",
-                        detail="Zufällige Auswahl",
-                        phase="Agent / Aktion",
-                    )
-                    play_random_music(load_config, logging_enabled=LOGGING_ENABLED)
-                elif current_playback_type == "podcast":
-                    report_status(
-                        badge="Podcast",
-                        activity="Wechsle auf nächste Folge",
-                        detail="Zufällige Auswahl",
-                        phase="Agent / Aktion",
-                    )
-                    play_random_podcast(logging_enabled=LOGGING_ENABLED)
-                found = True
-
-        elif "podcast" in cmd_text:
-            report_status(
-                badge="Podcast",
-                activity="Starte zufälligen Podcast",
-                detail="Lade Audiodatei...",
-                phase="Agent / Aktion",
-            )
-            if play_random_podcast(logging_enabled=LOGGING_ENABLED):
-                found = True
-
-        elif any(
-            k in cmd_text
-            for k in [
-                "musik",
-                "musik spielen",
-                "musik abspielen",
-                "play music",
-                "music",
-                "play song",
-            ]
-        ):
-            report_status(
-                badge="Musik",
-                activity="Starte zufällige Musik",
-                detail="Lade Audiodatei...",
-                phase="Agent / Aktion",
-            )
-            if play_random_music(load_config, logging_enabled=LOGGING_ENABLED):
-                found = True
-
-        elif "zufälliges rezept" in cmd_text:
-            report_status(
-                badge="Rezepte",
-                activity="Wähle zufälliges Rezept",
-                detail="Vorlesen gestartet",
-                phase="Agent / Aktion",
-            )
-            rezepte_list = get_rezepte()
-            if not rezepte_list:
-                speak(
-                    "Es sind keine Rezepte verfügbar.",
-                    tts_enabled=TTS_ENABLED,
-                    logging_enabled=LOGGING_ENABLED,
-                )
+            if outcome.get("mode") == "ai_trigger":
                 found = True
             else:
-                random_rezept = random.choice(rezepte_list)
-                log(
-                    f"Zufälliges Rezept ausgewählt: {random_rezept}",
-                    enabled=LOGGING_ENABLED,
-                )
-                rezept_data = get_rezept_zutaten(random_rezept, "1")
-                read_recipe_aloud(rezept_data)
-                found = True
-
-        elif "rezepte vorlesen" in cmd_text or "rezepte vortragen" in cmd_text:
-            log("Rezeptauswahl per Sprache (nur vorlesen)", enabled=LOGGING_ENABLED)
-            show_rezept_by_speech()
-            found = True
-
-        elif "rezepte" in cmd_text or "rezept" in cmd_text:
-            log("Rezeptauswahl per Sprache", enabled=LOGGING_ENABLED)
-            show_rezept_by_speech()
-            found = True
-
-        else:
-            config = load_config()
-            custom_commands = config.get("custom_commands", {})
-            for trigger, command in custom_commands.items():
-                if trigger in cmd_text:
-                    report_status(
-                        badge="Programm",
-                        activity=f"Starte '{command}'",
-                        detail=f"Custom-Trigger: {trigger}",
-                        phase="Agent / Aktion",
+                ai_reply = str(outcome.get("response") or "").strip()
+                if not ai_reply:
+                    ai_reply = (
+                        "Ich konnte leider keine verwertbare Antwort erhalten."
                     )
-                    try:
-                        start_program(command)
-                        found = True
-                        break
-                    except Exception as e:
-                        log(
-                            f"Fehler beim Ausführen des Custom-Befehls '{trigger}': {e}",
-                            enabled=LOGGING_ENABLED,
-                        )
-                        speak(
-                            f"Fehler bei der Ausführung von {trigger}",
-                            tts_enabled=TTS_ENABLED,
-                            logging_enabled=LOGGING_ENABLED,
-                        )
-                        found = True
-                        break
-
-            if not found:
-                for key, command in befehle.items():
-                    if key in cmd_text:
-                        report_status(
-                            badge="Programm",
-                            activity=f"Starte {command}",
-                            detail=f"Trigger: {key}",
-                            phase="Agent / Aktion",
-                        )
-                        start_program(command)
-                        found = True
-                        break
+                report_response(ai_reply)
+                report_status(
+                    badge="Ausgabe",
+                    activity="Antwort von der KI erhalten",
+                    detail="Kein Trigger passend – normale Antwort",
+                    phase="Ausgabe",
+                )
+                speak_with_wave(ai_reply)
+                found = True
 
     if not found:
         report_status(
@@ -848,11 +834,7 @@ def voice_assistant_loop() -> None:
                         msg = "Keine Log-Dateien zum Löschen gefunden."
                     log(msg, enabled=LOGGING_ENABLED)
                     report_response(msg)
-                    speak(
-                        msg,
-                        tts_enabled=TTS_ENABLED,
-                        logging_enabled=LOGGING_ENABLED,
-                    )
+                    speak_with_wave(msg)
                     report_status(
                         badge="Bereit",
                         activity="Bereinigung abgeschlossen",
@@ -874,7 +856,7 @@ def voice_assistant_loop() -> None:
 
 [MUSIK-BEFEHLE]
 musik          - Spielt zufällige Musik ab
-stopp/stop     - Stoppt Musik/TTS
+stopp/stop     - Stoppt Musik/TTS komplett (kein nächster Titel)
 next/nächsten  - Nächstes Lied
 
 [REZEPT-BEFEHLE]
@@ -973,13 +955,7 @@ ki ende        - Beendet AI-Agent-Modus
                     break
 
                 if text and ("stopp" in text or "stop" in text):
-                    stop_media(logging_enabled=LOGGING_ENABLED)
-                    stop_tts(logging_enabled=LOGGING_ENABLED)
-                    report_status(
-                        badge="Gestoppt",
-                        activity="Wiedergabe/TTS gestoppt",
-                        phase="Ausgabe",
-                    )
+                    stop_everything_now(trigger_label=text)
                     continue
 
                 wakeword_hit = next((ww for ww in wakewords if ww in text), None)
@@ -1110,18 +1086,7 @@ def main() -> None:
         on_open_config=lambda: gui_queue.put(("open_config",)),
         on_open_rezepte=lambda: gui_queue.put(("open_rezepte",)),
         on_stop_all=lambda: (
-            stop_media(logging_enabled=LOGGING_ENABLED),
-            stop_tts(logging_enabled=LOGGING_ENABLED),
-            gui_queue.put(
-                (
-                    "status_update",
-                    "Gestoppt",
-                    "Manueller Stopp ausgelöst",
-                    "Wiedergabe beendet",
-                    "Ausgabe",
-                    True,
-                )
-            ),
+            stop_everything_now(trigger_label="gui_button"),
         ),
     )
 
@@ -1180,6 +1145,10 @@ def main() -> None:
                         phase=phase,
                         record_step=record_step,
                     )
+
+                elif kind == "wave_state":
+                    _, active_flag = task
+                    activity_win.set_speaking_active(bool(active_flag))
 
                 elif kind == "response_update":
                     _, resp_text = task

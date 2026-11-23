@@ -326,6 +326,9 @@ class ActivityMonitorWindow:
         self._wave_color = HUD_CYAN
         self._pulse_speed = 1.0
         self._active_phase_key = "LAUSCHEN"
+        self._speaking_active = False
+        self._voice_amp_target = 6.0
+        self._voice_amp_current = 6.0
         self._anim_after_id: Optional[str] = None
 
         self.window = create_toplevel(
@@ -376,8 +379,8 @@ class ActivityMonitorWindow:
 
         self.hud_canvas = tk.Canvas(
             deck_inner,
-            width=260,
-            height=112,
+            width=300,
+            height=116,
             bg=HUD_BG,
             highlightbackground=HUD_BORDER,
             highlightthickness=1,
@@ -552,22 +555,31 @@ class ActivityMonitorWindow:
         except Exception:
             pass
 
+    def set_speaking_active(self, active: bool) -> None:
+        """Aktiviert oder dämpft die schwingenden Audio-/Sprachwellen."""
+        self._speaking_active = bool(active)
+        self._voice_amp_target = 26.0 if self._speaking_active else 5.0
+
     def _animate_hud(self) -> None:
         if shutdown_event.is_set():
             return
         try:
             if self.window.winfo_exists():
-                self._anim_phase += 0.16 * self._pulse_speed
+                speed_mult = 1.65 if self._speaking_active else 1.0
+                self._anim_phase += 0.16 * self._pulse_speed * speed_mult
+                self._voice_amp_current += (
+                    self._voice_amp_target - self._voice_amp_current
+                ) * 0.25
                 self._draw_visualizer()
-                self._anim_after_id = self.window.after(45, self._animate_hud)
+                self._anim_after_id = self.window.after(40, self._animate_hud)
         except Exception:
             pass
 
     def _draw_visualizer(self) -> None:
         c = self.hud_canvas
         c.delete("all")
-        w = 260
-        h = 112
+        w = 300
+        h = 116
         mid_y = h // 2
 
         for gx in range(0, w + 1, 26):
@@ -575,8 +587,22 @@ class ActivityMonitorWindow:
         for gy in range(0, h + 1, 22):
             c.create_line(0, gy, w, gy, fill="#081629", width=1)
 
-        cx, cy = 48, mid_y
-        radius = 18 + 5 * math.sin(self._anim_phase * 1.4)
+        # Zarte Mittellinie für die Audio-Wellen
+        c.create_line(
+            82,
+            mid_y,
+            w - 10,
+            mid_y,
+            fill="#0e2942",
+            width=1,
+            dash=(3, 4),
+        )
+
+        cx, cy = 44, mid_y
+        core_pulse = 1.4 if self._speaking_active else 1.0
+        radius = 17 + (6 if self._speaking_active else 4) * math.sin(
+            self._anim_phase * 1.4 * core_pulse
+        )
         c.create_oval(
             cx - radius - 6,
             cy - radius - 6,
@@ -602,30 +628,74 @@ class ActivityMonitorWindow:
             outline="",
         )
 
-        start_x = 84
-        end_x = w - 12
-        amp_scale = 24 if self._active_phase_key in ("AGENT / AKTION", "AUSGABE") else 14
+        start_x = 82
+        end_x = w - 10
+        base_amp = (
+            28
+            if self._active_phase_key in ("AGENT / AKTION", "AUSGABE")
+            else 15
+        )
+        amp_scale = max(base_amp, self._voice_amp_current)
+
+        # Subtile vertikale Audio-Balken im Hintergrund
+        bar_count = 18
+        span = max(1, end_x - start_x)
+        for b_idx in range(bar_count):
+            frac = (b_idx + 0.5) / bar_count
+            bx = start_x + frac * span
+            window_env = math.sin(frac * math.pi) ** 1.2
+            mod = 0.45 + 0.55 * abs(
+                math.sin(self._anim_phase * 2.4 + b_idx * 0.65)
+            )
+            bar_h = max(3.0, amp_scale * 0.72 * window_env * mod)
+            c.create_line(
+                bx,
+                mid_y - bar_h,
+                bx,
+                mid_y + bar_h,
+                fill="#0f3554",
+                width=2,
+            )
 
         points_primary: List[float] = []
         points_secondary: List[float] = []
-        for x in range(start_x, end_x + 1, 4):
-            rel = (x - start_x) / max(1, (end_x - start_x))
-            envelope = math.sin(rel * math.pi)
+        points_harmonic: List[float] = []
+        for x in range(start_x, end_x + 1, 3):
+            rel = (x - start_x) / span
+            envelope = math.sin(rel * math.pi) ** 1.15
+            syllable_mod = 0.72 + 0.28 * math.sin(
+                rel * 7.5 - self._anim_phase * 1.3
+            )
             y1 = (
                 mid_y
                 + envelope
+                * syllable_mod
                 * amp_scale
-                * math.sin(rel * 10.0 - self._anim_phase * 2.2)
+                * math.sin(rel * 11.0 - self._anim_phase * 2.3)
             )
             y2 = (
                 mid_y
                 + envelope
-                * (amp_scale * 0.65)
-                * math.cos(rel * 14.0 + self._anim_phase * 1.7)
+                * (amp_scale * 0.68)
+                * math.cos(rel * 15.0 + self._anim_phase * 1.8)
+            )
+            y3 = (
+                mid_y
+                + envelope
+                * (amp_scale * 0.42)
+                * math.sin(rel * 22.0 - self._anim_phase * 3.1)
             )
             points_primary.extend([float(x), float(y1)])
             points_secondary.extend([float(x), float(y2)])
+            points_harmonic.extend([float(x), float(y3)])
 
+        if len(points_harmonic) >= 4:
+            c.create_line(
+                points_harmonic,
+                fill=HUD_GREEN if self._speaking_active else HUD_CYAN_DIM,
+                width=1,
+                smooth=True,
+            )
         if len(points_secondary) >= 4:
             c.create_line(
                 points_secondary,
@@ -701,16 +771,33 @@ class ActivityMonitorWindow:
     ) -> None:
         try:
             self.refresh_agent_badge()
-            self.mode_badge.configure(text=f"[ {badge.upper()} ]")
+            upper_badge = badge.upper()
+            self.mode_badge.configure(text=f"[ {upper_badge} ]")
             self.current_task_label.configure(text=activity)
             if detail:
                 self.substatus_label.configure(text=detail)
             norm_phase = self._normalize_phase(phase)
             if norm_phase and norm_phase in self.phase_labels:
                 self._highlight_phase(norm_phase)
+
+            speaking_states = {
+                "LAUSCHE",
+                "WAKEWORD",
+                "VERSTEHEN",
+                "REZEPTE",
+                "AI-AGENT",
+                "KI-ROUTER",
+                "AUSGABE",
+            }
+            quiet_states = {"GESTOPPT", "BEREIT", "UNBEKANNT", "WARTE"}
+            if upper_badge in quiet_states:
+                self.set_speaking_active(False)
+            elif upper_badge in speaking_states:
+                self.set_speaking_active(True)
+
             if record_step:
                 ts = datetime.datetime.now().strftime("%H:%M:%S")
-                entry = f"[{ts}] {badge.upper()} :: {activity}"
+                entry = f"[{ts}] {upper_badge} :: {activity}"
                 self.steps_listbox.insert(0, entry)
                 if self.steps_listbox.size() > 30:
                     self.steps_listbox.delete(30, tk.END)
