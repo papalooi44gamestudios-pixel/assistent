@@ -7,3 +7,4 @@ sprachlog.txt
 config.json
 *.env
 models/
+agent.md
