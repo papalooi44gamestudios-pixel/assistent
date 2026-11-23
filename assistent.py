@@ -20,6 +20,7 @@ from audio_manager import (
     stop_tts,
 )
 from config_manager import (
+    AGENT_FILE,
     BASE_DIR,
     CONFIG_FILE,
     DEFAULT_OLLAMA_HOST,
@@ -27,6 +28,7 @@ from config_manager import (
     LOG_FILE,
     get_configured_wakewords,
     get_default_config,
+    load_agent_instructions,
     load_config,
     log,
     read_stdin_line,
@@ -34,10 +36,12 @@ from config_manager import (
     stop_proc,
 )
 from gui_manager import (
+    ActivityMonitorWindow,
     create_app_root,
     show_config_window,
     show_initial_setup_window,
     show_rezept_result_window,
+    show_rezepte_gui,
 )
 from ollama_modul import OllamaModule, ask_ollama
 from rezepte import format_rezept, get_rezept_zutaten, get_rezepte, ist_zahl
@@ -51,11 +55,13 @@ from vosk_speech import (
 ollama_bot = OllamaModule(
     model=DEFAULT_OLLAMA_MODEL,
     host=DEFAULT_OLLAMA_HOST,
+    agent_instructions_provider=lambda: load_agent_instructions(AGENT_FILE),
 )
 
 
 def setup_ollama() -> None:
-    """Aktualisiert das Ollama-Modul anhand der Konfiguration und Umgebungsvariablen."""
+    """Aktualisiert das Ollama-Modul anhand der Konfiguration, agent.md und Umgebungsvariablen."""
+    load_agent_instructions(AGENT_FILE)
     config = load_config()
     host = (
         os.environ.get("OLLAMA_HOST")
@@ -67,8 +73,12 @@ def setup_ollama() -> None:
         or config.get("ollama_model")
         or DEFAULT_OLLAMA_MODEL
     ).strip()
-    ollama_bot.configure(model=model, host=host)
-    print(f"Ollama konfiguriert: Host={host}, Modell={model}")
+    ollama_bot.configure(
+        model=model,
+        host=host,
+        agent_instructions_provider=lambda: load_agent_instructions(AGENT_FILE),
+    )
+    print(f"Ollama konfiguriert: Host={host}, Modell={model}, Agent={AGENT_FILE}")
 
 
 _initial_config = load_config()
@@ -86,21 +96,6 @@ except Exception as e:
     print(f"Fehler bei der Ollama-Initialisierung: {e}")
 
 
-def reload_config() -> None:
-    """Lädt die Konfiguration neu und aktualisiert globale Variablen sowie Ollama."""
-    global DEBUG, TTS_ENABLED, LOGGING_ENABLED
-    config = load_config()
-    DEBUG = bool(config.get("debug_mode", False))
-    TTS_ENABLED = bool(config.get("tts_enabled", True))
-    LOGGING_ENABLED = bool(config.get("logging_enabled", True))
-    setup_ollama()
-    log(
-        f"Konfiguration neu geladen: DEBUG={DEBUG}, TTS={TTS_ENABLED}, "
-        f"LOGGING={LOGGING_ENABLED}, MODEL={ollama_bot.model}",
-        enabled=LOGGING_ENABLED,
-    )
-
-
 gui_queue: "queue.Queue[Any]" = queue.Queue()
 model_en = None
 rec_en = None
@@ -112,6 +107,45 @@ befehle = {
     "nautilus": "nautilus",
     "discord": "discord",
 }
+
+
+def report_status(
+    badge: str,
+    activity: str,
+    detail: str = "",
+    phase: Optional[str] = None,
+    record_step: bool = True,
+    write_log: bool = True,
+) -> None:
+    """Aktualisiert die Status-GUI und schreibt optional ins Log."""
+    if write_log:
+        log_msg = f"{badge}: {activity}" + (f" ({detail})" if detail else "")
+        log(log_msg, enabled=LOGGING_ENABLED)
+    gui_queue.put(
+        ("status_update", badge, activity, detail, phase, record_step)
+    )
+
+
+def report_response(response_text: str) -> None:
+    """Zeigt die letzte Antwort/Ausgabe in der Status-GUI an."""
+    if response_text:
+        gui_queue.put(("response_update", response_text))
+
+
+def reload_config() -> None:
+    """Lädt die Konfiguration und agent.md neu."""
+    global DEBUG, TTS_ENABLED, LOGGING_ENABLED
+    config = load_config()
+    DEBUG = bool(config.get("debug_mode", False))
+    TTS_ENABLED = bool(config.get("tts_enabled", True))
+    LOGGING_ENABLED = bool(config.get("logging_enabled", True))
+    setup_ollama()
+    report_status(
+        badge="Konfiguration",
+        activity="Einstellungen & agent.md aktualisiert",
+        detail=f"Modell: {ollama_bot.model} | TTS: {'An' if TTS_ENABLED else 'Aus'}",
+        phase="Agent / Aktion",
+    )
 
 
 def start_program(cmd: str) -> bool:
@@ -138,7 +172,13 @@ def start_program(cmd: str) -> bool:
 
 def read_recipe_aloud(rezept_data: Optional[Dict[str, Any]]) -> None:
     """Liest ein Rezept laut vor."""
-    log("DEBUG: read_recipe_aloud GESTARTET", enabled=LOGGING_ENABLED)
+    rezept_name = rezept_data.get("name", "") if rezept_data else ""
+    report_status(
+        badge="Ausgabe",
+        activity=f"Lese Rezept vor: {rezept_name}",
+        detail="Sprachausgabe läuft...",
+        phase="Ausgabe",
+    )
     if not rezept_data:
         log("Kein gültiges Rezept zum Vorlesen vorhanden.", enabled=LOGGING_ENABLED)
         return
@@ -178,12 +218,22 @@ def read_recipe_aloud(rezept_data: Optional[Dict[str, Any]]) -> None:
         )
         time.sleep(1.5)
 
-    log("DEBUG: read_recipe_aloud BEENDET", enabled=LOGGING_ENABLED)
+    report_status(
+        badge="Bereit",
+        activity="Rezeptvorlesen abgeschlossen",
+        detail="Warte auf nächsten Befehl...",
+        phase="Lauschen",
+    )
 
 
 def show_rezept_by_speech() -> bool:
     """Fragt per Sprache Rezept-Nummer und Menge ab und zeigt das Ergebnis in einer GUI an."""
-    log("DEBUG: show_rezept_by_speech GESTARTET", enabled=LOGGING_ENABLED)
+    report_status(
+        badge="Rezepte",
+        activity="Rezeptauswahl gestartet",
+        detail="Warte auf Rezeptnummer...",
+        phase="Verstehen",
+    )
     rezepte_list = get_rezepte()
     if not rezepte_list:
         speak(
@@ -274,7 +324,12 @@ def show_rezept_by_speech() -> bool:
         return False
 
     found_rezept = rezepte_list[idx - 1]
-    log(f"Rezept ausgewählt: {found_rezept}", enabled=LOGGING_ENABLED)
+    report_status(
+        badge="Rezepte",
+        activity=f"Rezept '{found_rezept}' gewählt",
+        detail="Frage Portionenzahl ab...",
+        phase="Verstehen",
+    )
     speak(
         f"Rezept {found_rezept} ausgewählt.",
         tts_enabled=TTS_ENABLED,
@@ -328,6 +383,7 @@ def show_rezept_by_speech() -> bool:
         return False
 
     result_text = format_rezept(rezept_data)
+    report_response(result_text)
     gui_queue.put(("show_rezept_result", found_rezept, result_text))
 
     speak(
@@ -356,7 +412,12 @@ def show_rezept_by_speech() -> bool:
         log("Rezept wird nicht vorgelesen.", enabled=LOGGING_ENABLED)
         speak("Okay.", tts_enabled=TTS_ENABLED, logging_enabled=LOGGING_ENABLED)
 
-    log("DEBUG: show_rezept_by_speech BEENDET", enabled=LOGGING_ENABLED)
+    report_status(
+        badge="Bereit",
+        activity="Rezeptanzeige abgeschlossen",
+        detail="Warte auf nächsten Befehl...",
+        phase="Lauschen",
+    )
     return True
 
 
@@ -367,38 +428,76 @@ def process_command(cmd_text: str) -> None:
     if not cmd_text:
         return
 
+    report_status(
+        badge="Eingabe",
+        activity=f"Verarbeite: '{cmd_text}'",
+        detail="Prüfe Befehle und Agent-Modus...",
+        phase="Verstehen",
+    )
+
     found = False
 
     if llm_mode_active:
         if "ki ende" in cmd_text or "ollama ende" in cmd_text:
             llm_mode_active = False
-            log("Lokaler LLM-Modus beendet.", enabled=LOGGING_ENABLED)
+            msg = "Lokaler AI-Agent beendet."
+            report_response(msg)
+            report_status(
+                badge="Bereit",
+                activity=msg,
+                detail="Zurück im Standardmodus",
+                phase="Ausgabe",
+            )
             speak(
-                "Lokaler LLM-Modus beendet.",
+                msg,
                 tts_enabled=TTS_ENABLED,
                 logging_enabled=LOGGING_ENABLED,
             )
             found = True
         else:
-            log(f"Sende an lokales Ollama (Chat-Modus): {cmd_text}", enabled=LOGGING_ENABLED)
+            load_agent_instructions(AGENT_FILE)
+            report_status(
+                badge="AI-Agent",
+                activity=f"Denkt mit {ollama_bot.model}...",
+                detail=f"Regeln aus {os.path.basename(AGENT_FILE)} aktiv | Frage: {cmd_text}",
+                phase="Agent / Aktion",
+            )
             llm_response = ask_ollama(
                 ollama_bot, cmd_text, logging_enabled=LOGGING_ENABLED
+            )
+            report_response(llm_response)
+            report_status(
+                badge="Ausgabe",
+                activity="Antwort vom AI-Agenten erhalten",
+                detail="Sprachausgabe & Anzeige aktiv",
+                phase="Ausgabe",
             )
             speak(
                 llm_response,
                 tts_enabled=TTS_ENABLED,
                 logging_enabled=LOGGING_ENABLED,
             )
+            report_status(
+                badge="AI-Agent",
+                activity="Bereit für nächste Frage",
+                detail=f"Modell: {ollama_bot.model} ('ki ende' zum Beenden)",
+                phase="Lauschen",
+            )
             found = True
     else:
         if "ki" in cmd_text or "ollama" in cmd_text:
+            load_agent_instructions(AGENT_FILE)
             llm_mode_active = True
-            log(
-                "Lokaler LLM-Modus aktiviert. Sag 'ki ende' zum Beenden.",
-                enabled=LOGGING_ENABLED,
+            msg = f"AI-Agent ({ollama_bot.model}) mit {os.path.basename(AGENT_FILE)} aktiviert."
+            report_response(msg)
+            report_status(
+                badge="AI-Agent",
+                activity="AI-Agent aktiviert",
+                detail=f"Modell: {ollama_bot.model} | Anweisungen aus {os.path.basename(AGENT_FILE)}",
+                phase="Agent / Aktion",
             )
             speak(
-                "Lokaler LLM-Modus aktiviert.",
+                "Lokaler AI-Agent aktiviert.",
                 tts_enabled=TTS_ENABLED,
                 logging_enabled=LOGGING_ENABLED,
             )
@@ -407,23 +506,43 @@ def process_command(cmd_text: str) -> None:
         elif "stopp" in cmd_text or "stop" in cmd_text or "ende" in cmd_text:
             media_stopped = stop_media(logging_enabled=LOGGING_ENABLED)
             stop_tts(logging_enabled=LOGGING_ENABLED)
-            if media_stopped:
-                log("Medien und TTS gestoppt", enabled=LOGGING_ENABLED)
-            else:
-                log("TTS gestoppt", enabled=LOGGING_ENABLED)
+            report_status(
+                badge="Gestoppt",
+                activity="Medien & Sprachausgabe gestoppt"
+                if media_stopped
+                else "Sprachausgabe gestoppt",
+                detail="Wiedergabe beendet",
+                phase="Ausgabe",
+            )
             found = True
 
         elif "next" in cmd_text or "nächsten" in cmd_text or "nächster" in cmd_text:
             if stop_media(logging_enabled=LOGGING_ENABLED):
                 if current_playback_type == "music":
-                    log("Spiele nächstes Lied", enabled=LOGGING_ENABLED)
+                    report_status(
+                        badge="Musik",
+                        activity="Wechsle auf nächsten Titel",
+                        detail="Zufällige Auswahl",
+                        phase="Agent / Aktion",
+                    )
                     play_random_music(load_config, logging_enabled=LOGGING_ENABLED)
                 elif current_playback_type == "podcast":
-                    log("Spiele nächsten Podcast", enabled=LOGGING_ENABLED)
+                    report_status(
+                        badge="Podcast",
+                        activity="Wechsle auf nächste Folge",
+                        detail="Zufällige Auswahl",
+                        phase="Agent / Aktion",
+                    )
                     play_random_podcast(logging_enabled=LOGGING_ENABLED)
                 found = True
 
         elif "podcast" in cmd_text:
+            report_status(
+                badge="Podcast",
+                activity="Starte zufälligen Podcast",
+                detail="Lade Audiodatei...",
+                phase="Agent / Aktion",
+            )
             if play_random_podcast(logging_enabled=LOGGING_ENABLED):
                 found = True
 
@@ -438,11 +557,22 @@ def process_command(cmd_text: str) -> None:
                 "play song",
             ]
         ):
+            report_status(
+                badge="Musik",
+                activity="Starte zufällige Musik",
+                detail="Lade Audiodatei...",
+                phase="Agent / Aktion",
+            )
             if play_random_music(load_config, logging_enabled=LOGGING_ENABLED):
                 found = True
 
         elif "zufälliges rezept" in cmd_text:
-            log("Zufälliges Rezept wird vorgelesen", enabled=LOGGING_ENABLED)
+            report_status(
+                badge="Rezepte",
+                activity="Wähle zufälliges Rezept",
+                detail="Vorlesen gestartet",
+                phase="Agent / Aktion",
+            )
             rezepte_list = get_rezepte()
             if not rezepte_list:
                 speak(
@@ -476,7 +606,12 @@ def process_command(cmd_text: str) -> None:
             custom_commands = config.get("custom_commands", {})
             for trigger, command in custom_commands.items():
                 if trigger in cmd_text:
-                    log(f"Starte Custom-Befehl: {command}", enabled=LOGGING_ENABLED)
+                    report_status(
+                        badge="Programm",
+                        activity=f"Starte '{command}'",
+                        detail=f"Custom-Trigger: {trigger}",
+                        phase="Agent / Aktion",
+                    )
                     try:
                         start_program(command)
                         found = True
@@ -497,15 +632,22 @@ def process_command(cmd_text: str) -> None:
             if not found:
                 for key, command in befehle.items():
                     if key in cmd_text:
-                        log(f"Starte: {command}", enabled=LOGGING_ENABLED)
+                        report_status(
+                            badge="Programm",
+                            activity=f"Starte {command}",
+                            detail=f"Trigger: {key}",
+                            phase="Agent / Aktion",
+                        )
                         start_program(command)
                         found = True
                         break
 
     if not found:
-        log(
-            f"Kein definierter Befehl erkannt für: '{cmd_text}'",
-            enabled=LOGGING_ENABLED,
+        report_status(
+            badge="Unbekannt",
+            activity=f"Kein Befehl für '{cmd_text}'",
+            detail="Keine Aktion ausgelöst",
+            phase="Ausgabe",
         )
 
 
@@ -513,17 +655,34 @@ def voice_assistant_loop() -> None:
     """Haupt-Loop des Sprachassistenten (läuft in eigenem Thread)."""
     global model_en, rec_en, llm_mode_active
 
+    report_status(
+        badge="Start",
+        activity="Initialisiere Assistent & agent.md...",
+        detail="Lade Konfiguration...",
+        phase="Agent / Aktion",
+    )
+    load_agent_instructions(AGENT_FILE)
+
     for _ in range(20):
         if shutdown_event.is_set():
             return
         time.sleep(0.1)
 
     try:
-        print("Lade Vosk-Modell...")
+        report_status(
+            badge="Spracherkennung",
+            activity="Lade Vosk-Sprachmodell...",
+            detail="models/model_en",
+            phase="Verstehen",
+        )
         model_en = load_model("model_en")
-        print("Erstelle KaldiRecognizer...")
         rec_en = vosk.KaldiRecognizer(model_en, 16000, build_wakeword_grammar())
-        print("Vosk initialisiert erfolgreich")
+        report_status(
+            badge="Spracherkennung",
+            activity="Sprachmodell geladen",
+            detail="Bereit für Erkennung",
+            phase="Lauschen",
+        )
     except Exception as e:
         print(f"Fehler beim Laden des Vosk-Modells: {e}")
         print("Der Sprachassistent läuft im DEBUG-Modus (nur Texteingabe).")
@@ -532,9 +691,20 @@ def voice_assistant_loop() -> None:
         traceback.print_exc()
         model_en = None
         rec_en = None
+        report_status(
+            badge="Textmodus",
+            activity="Kein Vosk-Modell aktiv",
+            detail="Läuft über Text-/DEBUG-Eingabe",
+            phase="Lauschen",
+        )
 
     active_wakewords = get_configured_wakewords()
-    print(f"Sprachassistent gestartet – Wakewords: {', '.join(active_wakewords)}")
+    report_status(
+        badge="Aktiv",
+        activity="Assistent betriebsbereit",
+        detail=f"Wakewords: {', '.join(active_wakewords)} | Agent: {os.path.basename(AGENT_FILE)}",
+        phase="Lauschen",
+    )
     prompt_printed = False
 
     while not shutdown_event.is_set():
@@ -567,7 +737,16 @@ def voice_assistant_loop() -> None:
                     shutdown_event.set()
                     break
 
-                if text == "/test":
+                if text == "/status":
+                    gui_queue.put(("open_status",))
+                    report_status(
+                        badge="GUI",
+                        activity="Statusfenster in den Vordergrund geholt",
+                        phase="Ausgabe",
+                    )
+                    continue
+
+                elif text == "/test":
                     log_filename_base = os.path.join(BASE_DIR, "test")
                     log_filename = f"{log_filename_base}.log"
                     counter = 1
@@ -575,9 +754,11 @@ def voice_assistant_loop() -> None:
                         log_filename = f"{log_filename_base}{counter}.log"
                         counter += 1
 
-                    print(
-                        f"Starte automatisierten Test. Ausgabe wird in "
-                        f"'{os.path.basename(log_filename)}' gespeichert."
+                    report_status(
+                        badge="Testlauf",
+                        activity="Führe automatisierten Test aus",
+                        detail=f"Protokoll: {os.path.basename(log_filename)}",
+                        phase="Agent / Aktion",
                     )
 
                     original_stdout = sys.stdout
@@ -612,19 +793,29 @@ def voice_assistant_loop() -> None:
                         sys.stdout = original_stdout
                         sys.stderr = original_stderr
                         log_file_handle.close()
-                        print(
-                            f"Test beendet. Log-Datei "
-                            f"'{os.path.basename(log_filename)}' wurde erstellt."
+                        report_status(
+                            badge="Test fertig",
+                            activity="Automatisierter Test abgeschlossen",
+                            detail=f"Gespeichert in {os.path.basename(log_filename)}",
+                            phase="Ausgabe",
                         )
                     continue
 
                 elif text == "/config":
-                    log("Öffne Konfigurationsfenster...", enabled=LOGGING_ENABLED)
+                    report_status(
+                        badge="GUI",
+                        activity="Öffne Konfigurationsfenster",
+                        phase="Agent / Aktion",
+                    )
                     gui_queue.put(("open_config",))
                     continue
 
                 elif text == "/delete":
-                    log("===== LÖSCHE LOG-DATEIEN =====", enabled=LOGGING_ENABLED)
+                    report_status(
+                        badge="Bereinigung",
+                        activity="Lösche Log-Dateien",
+                        phase="Agent / Aktion",
+                    )
                     deleted_files = []
                     for f in os.listdir(BASE_DIR):
                         if f.startswith("test") and f.endswith(".log"):
@@ -656,12 +847,18 @@ def voice_assistant_loop() -> None:
                     else:
                         msg = "Keine Log-Dateien zum Löschen gefunden."
                     log(msg, enabled=LOGGING_ENABLED)
+                    report_response(msg)
                     speak(
                         msg,
                         tts_enabled=TTS_ENABLED,
                         logging_enabled=LOGGING_ENABLED,
                     )
-                    log("===== LÖSCHEN BEENDET =====", enabled=LOGGING_ENABLED)
+                    report_status(
+                        badge="Bereit",
+                        activity="Bereinigung abgeschlossen",
+                        detail=msg,
+                        phase="Lauschen",
+                    )
                     continue
 
                 elif text == "/help":
@@ -670,8 +867,9 @@ def voice_assistant_loop() -> None:
 
 [SPEZIAL-BEFEHLE]
 /help          - Zeigt diese Hilfe
+/status        - Holt das Statusfenster nach vorne
 /test          - Führt automatisierten Test durch
-/config        - Öffnet Konfigurationsfenster
+/config        - Öffnet Konfigurationsfenster (inkl. agent.md)
 /delete        - Löscht Log-Dateien
 
 [MUSIK-BEFEHLE]
@@ -682,9 +880,9 @@ next/nächsten  - Nächstes Lied
 [REZEPT-BEFEHLE]
 rezepte        - Rezeptauswahl mit Menge und Vorlesen
 
-[LLM-BEFEHLE]
-ki / ollama    - Aktiviert lokalen LLM-Chat-Modus
-ki ende        - Beendet lokalen LLM-Chat-Modus
+[AI-AGENT-BEFEHLE]
+ki / ollama    - Aktiviert AI-Agent mit agent.md
+ki ende        - Beendet AI-Agent-Modus
 """
                     print(help_text)
                     log(help_text, enabled=LOGGING_ENABLED)
@@ -695,15 +893,27 @@ ki ende        - Beendet lokalen LLM-Chat-Modus
             else:
                 prompt_printed = False
                 if model_en is None or rec_en is None:
-                    print(
-                        "DEBUG: Spracherkennung nicht verfügbar. "
-                        "Aktiviere DEBUG-Modus für Texteingabe."
+                    report_status(
+                        badge="Warte",
+                        activity="Spracherkennung nicht aktiv",
+                        detail="Aktiviere DEBUG-Modus oder prüfe Vosk-Modell",
+                        phase="Lauschen",
+                        record_step=False,
+                        write_log=False,
                     )
                     time.sleep(1)
                     continue
 
                 rec_en = vosk.KaldiRecognizer(model_en, 16000, build_wakeword_grammar())
                 wakewords = get_configured_wakewords()
+                report_status(
+                    badge="Lausche",
+                    activity="Warte auf Wakeword...",
+                    detail=f"Aktiv: {', '.join(wakewords)}",
+                    phase="Lauschen",
+                    record_step=False,
+                    write_log=False,
+                )
 
                 proc_listen: Optional[subprocess.Popen] = None
                 try:
@@ -765,14 +975,21 @@ ki ende        - Beendet lokalen LLM-Chat-Modus
                 if text and ("stopp" in text or "stop" in text):
                     stop_media(logging_enabled=LOGGING_ENABLED)
                     stop_tts(logging_enabled=LOGGING_ENABLED)
+                    report_status(
+                        badge="Gestoppt",
+                        activity="Wiedergabe/TTS gestoppt",
+                        phase="Ausgabe",
+                    )
                     continue
 
                 wakeword_hit = next((ww for ww in wakewords if ww in text), None)
                 if text and wakeword_hit:
                     cmd_text = ""
-                    log(
-                        f"Wake Word '{wakeword_hit}' erkannt – warte auf Befehl...",
-                        enabled=LOGGING_ENABLED,
+                    report_status(
+                        badge="Wakeword",
+                        activity=f"Wakeword '{wakeword_hit}' erkannt",
+                        detail="Höre auf Befehl (bis zu 6s)...",
+                        phase="Verstehen",
                     )
 
                     sound_file = os.path.join(BASE_DIR, "1.wav")
@@ -888,6 +1105,26 @@ def main() -> None:
         print(f"Fehler bei GUI-Initialisierung: {e}")
         return
 
+    activity_win = ActivityMonitorWindow(
+        parent=root,
+        on_open_config=lambda: gui_queue.put(("open_config",)),
+        on_open_rezepte=lambda: gui_queue.put(("open_rezepte",)),
+        on_stop_all=lambda: (
+            stop_media(logging_enabled=LOGGING_ENABLED),
+            stop_tts(logging_enabled=LOGGING_ENABLED),
+            gui_queue.put(
+                (
+                    "status_update",
+                    "Gestoppt",
+                    "Manueller Stopp ausgelöst",
+                    "Wiedergabe beendet",
+                    "Ausgabe",
+                    True,
+                )
+            ),
+        ),
+    )
+
     setup_done = False
     setup_scheduled = False
 
@@ -934,11 +1171,31 @@ def main() -> None:
                 task = gui_queue.get_nowait()
                 kind = task[0]
 
-                if kind == "show_rezept_result":
+                if kind == "status_update":
+                    _, badge, activity, detail, phase, record_step = task
+                    activity_win.set_state(
+                        badge=badge,
+                        activity=activity,
+                        detail=detail,
+                        phase=phase,
+                        record_step=record_step,
+                    )
+
+                elif kind == "response_update":
+                    _, resp_text = task
+                    activity_win.set_last_response(resp_text)
+
+                elif kind == "open_status":
+                    activity_win.show()
+
+                elif kind == "show_rezept_result":
                     _, rezept_name, result_text = task
                     show_rezept_result_window(
                         rezept_name, result_text, logging_enabled=LOGGING_ENABLED
                     )
+
+                elif kind == "open_rezepte":
+                    show_rezepte_gui(logging_enabled=LOGGING_ENABLED)
 
                 elif kind == "open_config":
                     show_config_window(on_saved=reload_config)

@@ -1,19 +1,25 @@
 import os
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 import ollama
 
-from config_manager import DEFAULT_OLLAMA_HOST, DEFAULT_OLLAMA_MODEL, log
+from config_manager import (
+    DEFAULT_OLLAMA_HOST,
+    DEFAULT_OLLAMA_MODEL,
+    load_agent_instructions,
+    log,
+)
 
 
 class OllamaModule:
-    """Wiederverwendbares Modul für lokale Ollama-Anfragen mit Standardmodell qwen3.5:9b."""
+    """Wiederverwendbares Modul für lokale Ollama-Anfragen mit Standardmodell qwen3.5:9b und agent.md."""
 
     def __init__(
         self,
         model: Optional[str] = None,
         host: Optional[str] = None,
         system_prompt: Optional[str] = None,
+        agent_instructions_provider: Optional[Callable[[], str]] = None,
         temperature: float = 0.3,
         num_predict: int = 256,
     ) -> None:
@@ -25,12 +31,31 @@ class OllamaModule:
         ).strip()
         self.temperature = temperature
         self.num_predict = num_predict
-        self.system_prompt = system_prompt or (
-            "Du bist ein hilfreicher deutscher Sprachassistent mit Fokus auf Code, Linux und Technik. "
-            "Antworte immer auf Deutsch, kurz, direkt und präzise in maximal 2-3 Sätzen. "
-            "Nutze Stichwörter, wenn es schneller und klarer ist."
+        self.base_system_prompt = system_prompt or (
+            "Du bist ein hilfreicher lokaler AI-Agent mit Fokus auf Code, Linux und Technik."
+        )
+        self.agent_instructions_provider = (
+            agent_instructions_provider or load_agent_instructions
         )
         self.client = ollama.Client(host=self.host)
+
+    def build_system_prompt(self, extra_prompt: Optional[str] = None) -> str:
+        """Kombiniert Basis-Systemprompt mit den aktuellen Anweisungen aus agent.md."""
+        parts: List[str] = []
+        base = (extra_prompt if extra_prompt is not None else self.base_system_prompt).strip()
+        if base:
+            parts.append(base)
+
+        agent_rules = ""
+        try:
+            agent_rules = (self.agent_instructions_provider() or "").strip()
+        except Exception:
+            agent_rules = ""
+
+        if agent_rules:
+            parts.append(f"Verhaltensregeln aus agent.md:\n{agent_rules}")
+
+        return "\n\n".join(parts)
 
     def configure(
         self,
@@ -39,6 +64,7 @@ class OllamaModule:
         temperature: Optional[float] = None,
         num_predict: Optional[int] = None,
         system_prompt: Optional[str] = None,
+        agent_instructions_provider: Optional[Callable[[], str]] = None,
     ) -> None:
         if host:
             self.host = host.strip()
@@ -50,7 +76,9 @@ class OllamaModule:
         if num_predict is not None:
             self.num_predict = num_predict
         if system_prompt is not None:
-            self.system_prompt = system_prompt
+            self.base_system_prompt = system_prompt
+        if agent_instructions_provider is not None:
+            self.agent_instructions_provider = agent_instructions_provider
 
     def is_available(self) -> bool:
         try:
@@ -114,7 +142,7 @@ class OllamaModule:
         system_prompt: Optional[str] = None,
         model: Optional[str] = None,
     ) -> str:
-        sys_text = self.system_prompt if system_prompt is None else system_prompt
+        sys_text = self.build_system_prompt(extra_prompt=system_prompt)
         messages: List[Dict[str, str]] = []
         if sys_text:
             messages.append({"role": "system", "content": sys_text})
@@ -125,7 +153,7 @@ class OllamaModule:
 def ask_ollama(
     bot: OllamaModule, question: str, logging_enabled: bool = True
 ) -> str:
-    """Sendet eine Frage an das lokale Ollama-Modell."""
+    """Sendet eine Frage an das lokale Ollama-Modell (inkl. aktueller agent.md)."""
     if not question or not question.strip():
         return ""
 

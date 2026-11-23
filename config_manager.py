@@ -10,6 +10,8 @@ from typing import Any, Dict, List, Optional
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 CONFIG_FILE = os.path.join(BASE_DIR, "config.json")
 LOG_FILE = os.path.join(BASE_DIR, "sprachlog.txt")
+AGENT_FILE = os.path.join(BASE_DIR, "agent.md")
+
 DEFAULT_MUSIC_PATH = os.path.expanduser("~/Musik")
 FALLBACK_MUSIC_PATH = os.path.expanduser("~/musik")
 PODCAST_DIR = os.path.expanduser("~/Musik/nerdpodcast.de")
@@ -18,7 +20,53 @@ DEFAULT_OLLAMA_HOST = "http://127.0.0.1:11434"
 DEFAULT_OLLAMA_MODEL = "qwen3.5:9b"
 DEFAULT_WAKEWORDS: List[str] = ["hey computer"]
 
+DEFAULT_AGENT_INSTRUCTIONS = """# Agent-Anweisungen
+
+- Antworte immer auf Deutsch, klar, direkt und ohne Füllwörter.
+- Halte Antworten kurz (maximal 2 bis 3 Sätze), außer der Nutzer fragt explizit nach Details.
+- Nutze bei technischen Fragen oder Code präzise Stichwörter und konkrete Befehle.
+- Erfinde keine Fakten, Pfade oder Ergebnisse – sage klar, wenn etwas fehlt oder nicht verfügbar ist.
+- Bleibe hilfsbereit, sachlich und fokussiert auf die Aufgabe.
+"""
+
 shutdown_event = threading.Event()
+
+
+def ensure_agent_file(file_path: str = AGENT_FILE) -> str:
+    """Stellt sicher, dass agent.md existiert und gibt den Pfad zurück."""
+    if not os.path.exists(file_path):
+        try:
+            with open(file_path, "w", encoding="utf-8") as f:
+                f.write(DEFAULT_AGENT_INSTRUCTIONS.strip() + "\n")
+        except Exception as e:
+            print(f"Fehler beim Erstellen von {file_path}: {e}")
+    return file_path
+
+
+def load_agent_instructions(file_path: str = AGENT_FILE) -> str:
+    """Lädt die Verhaltensanweisungen des AI-Agents aus agent.md."""
+    ensure_agent_file(file_path)
+    try:
+        with open(file_path, "r", encoding="utf-8") as f:
+            content = f.read().strip()
+        return content if content else DEFAULT_AGENT_INSTRUCTIONS.strip()
+    except Exception as e:
+        print(f"Fehler beim Laden von {file_path}: {e}")
+        return DEFAULT_AGENT_INSTRUCTIONS.strip()
+
+
+def save_agent_instructions(content: str, file_path: str = AGENT_FILE) -> bool:
+    """Speichert aktualisierte Agent-Anweisungen in agent.md."""
+    try:
+        cleaned = content.strip()
+        if not cleaned:
+            cleaned = DEFAULT_AGENT_INSTRUCTIONS.strip()
+        with open(file_path, "w", encoding="utf-8") as f:
+            f.write(cleaned + "\n")
+        return True
+    except Exception as e:
+        print(f"Fehler beim Speichern von {file_path}: {e}")
+        return False
 
 
 def get_default_config() -> Dict[str, Any]:
@@ -29,6 +77,7 @@ def get_default_config() -> Dict[str, Any]:
         "logging_enabled": True,
         "ollama_model": DEFAULT_OLLAMA_MODEL,
         "ollama_host": DEFAULT_OLLAMA_HOST,
+        "agent_file": "agent.md",
         "music_paths": [DEFAULT_MUSIC_PATH],
         "wakewords": list(DEFAULT_WAKEWORDS),
         "custom_commands": {},
@@ -46,6 +95,22 @@ def normalize_wakewords(raw_wakewords: Any) -> List[str]:
             if cleaned and cleaned not in result:
                 result.append(cleaned)
     return result if result else list(DEFAULT_WAKEWORDS)
+
+
+def normalize_custom_commands(raw_commands: Any) -> Dict[str, str]:
+    """Bereinigt und normalisiert Triggerwort -> Befehl-Zuordnungen."""
+    cleaned_map: Dict[str, str] = {}
+    if not isinstance(raw_commands, dict):
+        return cleaned_map
+
+    for raw_trigger, raw_cmd in raw_commands.items():
+        if not isinstance(raw_trigger, str) or not isinstance(raw_cmd, str):
+            continue
+        trigger = " ".join(raw_trigger.strip().lower().split())
+        command = raw_cmd.strip()
+        if trigger and command:
+            cleaned_map[trigger] = command
+    return cleaned_map
 
 
 def load_wakewords_from_file(file_path: str) -> List[str]:
@@ -95,6 +160,61 @@ def export_wakewords_to_file(file_path: str, wakewords: List[str]) -> None:
             f.write("\n".join(cleaned_list) + ("\n" if cleaned_list else ""))
 
 
+def load_custom_commands_from_file(file_path: str) -> Dict[str, str]:
+    """Lädt Triggerwörter + Befehle aus einer .json- oder .txt-Datei."""
+    if not file_path or not os.path.exists(file_path):
+        raise FileNotFoundError(f"Datei nicht gefunden: {file_path}")
+
+    with open(file_path, "r", encoding="utf-8") as f:
+        content = f.read().strip()
+
+    if not content:
+        return {}
+
+    if file_path.lower().endswith(".json"):
+        data = json.loads(content)
+        if isinstance(data, dict):
+            if "custom_commands" in data and isinstance(data["custom_commands"], dict):
+                return normalize_custom_commands(data["custom_commands"])
+            return normalize_custom_commands(data)
+        raise ValueError(
+            "JSON muss ein Objekt mit Trigger->Befehl oder 'custom_commands' sein."
+        )
+
+    imported: Dict[str, str] = {}
+    for line in content.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if "=" in stripped:
+            trigger_part, cmd_part = stripped.split("=", 1)
+        elif ":" in stripped:
+            trigger_part, cmd_part = stripped.split(":", 1)
+        else:
+            continue
+
+        trigger = " ".join(trigger_part.strip().lower().split())
+        command = cmd_part.strip()
+        if trigger and command:
+            imported[trigger] = command
+    return imported
+
+
+def export_custom_commands_to_file(
+    file_path: str, custom_commands: Dict[str, str]
+) -> None:
+    """Exportiert Triggerwörter + Befehle als .json oder .txt."""
+    cleaned_map = normalize_custom_commands(custom_commands)
+    with open(file_path, "w", encoding="utf-8") as f:
+        if file_path.lower().endswith(".json"):
+            json.dump(
+                {"custom_commands": cleaned_map}, f, indent=4, ensure_ascii=False
+            )
+        else:
+            lines = [f"{trigger} = {cmd}" for trigger, cmd in cleaned_map.items()]
+            f.write("\n".join(lines) + ("\n" if lines else ""))
+
+
 def get_configured_wakewords() -> List[str]:
     """Liefert die aktuell in config.json gespeicherten Wakewords."""
     cfg = load_config()
@@ -115,6 +235,9 @@ def load_config() -> Dict[str, Any]:
                 if not loaded.get("music_paths"):
                     loaded["music_paths"] = [DEFAULT_MUSIC_PATH]
                 loaded["wakewords"] = normalize_wakewords(loaded.get("wakewords"))
+                loaded["custom_commands"] = normalize_custom_commands(
+                    loaded.get("custom_commands")
+                )
                 return loaded
         except Exception as e:
             print(f"Fehler beim Laden der Konfiguration: {e}")
@@ -126,6 +249,9 @@ def save_config(config: Dict[str, Any], logging_enabled: Optional[bool] = None) 
     try:
         to_save = dict(config)
         to_save["wakewords"] = normalize_wakewords(to_save.get("wakewords"))
+        to_save["custom_commands"] = normalize_custom_commands(
+            to_save.get("custom_commands")
+        )
         with open(CONFIG_FILE, "w", encoding="utf-8") as f:
             json.dump(to_save, f, indent=4, ensure_ascii=False)
         log(

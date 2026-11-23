@@ -1,3 +1,4 @@
+import datetime
 import os
 import tkinter as tk
 from tkinter import filedialog, messagebox, simpledialog, ttk
@@ -12,15 +13,21 @@ except ImportError:
     HAS_CTK = False
 
 from config_manager import (
+    AGENT_FILE,
     DEFAULT_MUSIC_PATH,
     DEFAULT_OLLAMA_HOST,
     DEFAULT_OLLAMA_MODEL,
+    export_custom_commands_to_file,
     export_wakewords_to_file,
     get_default_config,
+    load_agent_instructions,
     load_config,
+    load_custom_commands_from_file,
     load_wakewords_from_file,
     log,
+    normalize_custom_commands,
     normalize_wakewords,
+    save_agent_instructions,
     save_config,
 )
 from rezepte import format_rezept, get_rezept_zutaten, get_rezepte, ist_zahl
@@ -208,6 +215,256 @@ def make_listbox_with_scrollbar(
     lb.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
     sb.config(command=lb.yview)
     return container, lb
+
+
+class ActivityMonitorWindow:
+    """Moderne Status-Oberfläche (ohne Roh-Log), die den aktiven Arbeitszustand und Schritte zeigt."""
+
+    PHASES = ["Lauschen", "Verstehen", "Agent / Aktion", "Ausgabe"]
+
+    def __init__(
+        self,
+        parent: Any,
+        on_open_config: Callable[[], None],
+        on_open_rezepte: Callable[[], None],
+        on_stop_all: Callable[[], None],
+    ) -> None:
+        self.on_open_config = on_open_config
+        self.on_open_rezepte = on_open_rezepte
+        self.on_stop_all = on_stop_all
+
+        self.window = create_toplevel(
+            parent, title="Sprachassistent - Arbeitsstatus", geometry="820x560"
+        )
+        self.window.protocol("WM_DELETE_WINDOW", self._on_close)
+
+        # Kopfzeile mit Live-Indikator & Modus-Badge
+        top_bar = make_frame(self.window)
+        top_bar.pack(fill=tk.X, padx=16, pady=(16, 8))
+
+        make_label(
+            top_bar,
+            text="● ARBEITET / AKTIV",
+            font_size=16,
+            bold=True,
+            text_color="#22c55e" if HAS_CTK else "#15803d",
+        ).pack(side=tk.LEFT)
+
+        self.mode_badge = make_label(
+            top_bar,
+            text="BEREIT",
+            font_size=12,
+            bold=True,
+            text_color="#38bdf8" if HAS_CTK else "#0369a1",
+        )
+        self.mode_badge.pack(side=tk.RIGHT, padx=6)
+
+        # Hauptkarte: Aktuelle Tätigkeit & Unterstatus
+        hero_card = make_frame(self.window)
+        hero_card.pack(fill=tk.X, padx=16, pady=6)
+
+        self.current_task_label = make_label(
+            hero_card,
+            text="Initialisiere System und Agent-Regeln...",
+            font_size=15,
+            bold=True,
+        )
+        self.current_task_label.pack(anchor=tk.W, padx=14, pady=(12, 4))
+
+        self.substatus_label = make_label(
+            hero_card,
+            text="Bereit für Spracheingabe, Wakeword oder Debug-Befehle.",
+            font_size=11,
+            text_color="#94a3b8" if HAS_CTK else "#475569",
+        )
+        self.substatus_label.pack(anchor=tk.W, padx=14, pady=(0, 12))
+
+        # Phasen-Leiste (visueller Ablauf)
+        stepper_card = make_frame(self.window)
+        stepper_card.pack(fill=tk.X, padx=16, pady=6)
+
+        self.phase_labels: Dict[str, Any] = {}
+        for idx, phase in enumerate(self.PHASES):
+            lbl = make_label(
+                stepper_card,
+                text=f"○ {phase}",
+                font_size=11,
+                bold=False,
+                text_color="#64748b" if HAS_CTK else "#64748b",
+            )
+            lbl.pack(
+                side=tk.LEFT,
+                padx=(14 if idx == 0 else 10, 10),
+                pady=10,
+            )
+            self.phase_labels[phase] = lbl
+
+        # Info-Bereich: Letzte Antwort / Agent-Ergebnis + Aktivitätskarten
+        cards_row = make_frame(self.window)
+        cards_row.pack(fill=tk.BOTH, expand=True, padx=16, pady=6)
+
+        left_panel = make_frame(cards_row)
+        left_panel.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(0, 6))
+
+        make_label(
+            left_panel,
+            text="Letzte Antwort / Agent-Ausgabe",
+            font_size=12,
+            bold=True,
+        ).pack(anchor=tk.W, padx=12, pady=(10, 4))
+
+        if HAS_CTK and ctk is not None:
+            self.response_box = ctk.CTkTextbox(left_panel, font=("Arial", 12))
+            self.response_box.pack(fill=tk.BOTH, expand=True, padx=12, pady=(0, 12))
+            self.response_box.insert(
+                "1.0", "Noch keine Antwort vom AI-Agenten oder Assistenten vorhanden."
+            )
+            self.response_box.configure(state="disabled")
+        else:
+            self.response_box = tk.Text(
+                left_panel, font=("Arial", 11), wrap=tk.WORD
+            )
+            self.response_box.pack(fill=tk.BOTH, expand=True, padx=12, pady=(0, 12))
+            self.response_box.insert(
+                tk.END,
+                "Noch keine Antwort vom AI-Agenten oder Assistenten vorhanden.",
+            )
+            self.response_box.config(state=tk.DISABLED)
+
+        right_panel = make_frame(cards_row)
+        right_panel.pack(side=tk.RIGHT, fill=tk.BOTH, expand=True, padx=(6, 0))
+
+        make_label(
+            right_panel,
+            text="Letzte Schritte",
+            font_size=12,
+            bold=True,
+        ).pack(anchor=tk.W, padx=12, pady=(10, 4))
+
+        _, self.steps_listbox = make_listbox_with_scrollbar(right_panel, height=6)
+
+        # Steuerleiste
+        bottom_bar = make_frame(self.window)
+        bottom_bar.pack(fill=tk.X, padx=16, pady=(6, 16))
+
+        make_button(
+            bottom_bar,
+            text="⚙️ Konfiguration & agent.md",
+            command=self.on_open_config,
+            fg_color="#2563eb",
+            hover_color="#1d4ed8",
+            width=205,
+        ).pack(side=tk.LEFT, padx=4)
+
+        make_button(
+            bottom_bar,
+            text="📖 Rezepte",
+            command=self.on_open_rezepte,
+            fg_color="#0284c7",
+            hover_color="#0369a1",
+            width=120,
+        ).pack(side=tk.LEFT, padx=4)
+
+        make_button(
+            bottom_bar,
+            text="⏹ Stopp",
+            command=self.on_stop_all,
+            fg_color="#dc2626",
+            hover_color="#b91c1c",
+            width=110,
+        ).pack(side=tk.LEFT, padx=4)
+
+        make_button(
+            bottom_bar,
+            text="Schritte leeren",
+            command=self.clear_steps,
+            fg_color="#475569",
+            hover_color="#334155",
+            width=125,
+        ).pack(side=tk.RIGHT, padx=4)
+
+        self.set_state(
+            badge="BEREIT",
+            activity="System gestartet",
+            detail="Aktivitätsmonitor bereit.",
+            phase="Lauschen",
+        )
+
+    def _on_close(self) -> None:
+        try:
+            self.window.withdraw()
+        except Exception:
+            pass
+
+    def show(self) -> None:
+        try:
+            self.window.deiconify()
+            self.window.lift()
+            self.window.attributes("-topmost", True)
+        except Exception:
+            pass
+
+    def _highlight_phase(self, active_phase: str) -> None:
+        for phase, lbl in self.phase_labels.items():
+            is_active = phase == active_phase
+            color = (
+                ("#38bdf8" if HAS_CTK else "#0369a1")
+                if is_active
+                else ("#64748b" if HAS_CTK else "#64748b")
+            )
+            prefix = "● " if is_active else "○ "
+            try:
+                lbl.configure(
+                    text=f"{prefix}{phase}",
+                    text_color=color,
+                )
+            except Exception:
+                pass
+
+    def set_state(
+        self,
+        badge: str,
+        activity: str,
+        detail: str = "",
+        phase: Optional[str] = None,
+        record_step: bool = True,
+    ) -> None:
+        try:
+            self.mode_badge.configure(text=badge.upper())
+            self.current_task_label.configure(text=activity)
+            if detail:
+                self.substatus_label.configure(text=detail)
+            if phase and phase in self.phase_labels:
+                self._highlight_phase(phase)
+            if record_step:
+                ts = datetime.datetime.now().strftime("%H:%M:%S")
+                entry = f"[{ts}] {badge}: {activity}"
+                self.steps_listbox.insert(0, entry)
+                if self.steps_listbox.size() > 30:
+                    self.steps_listbox.delete(30, tk.END)
+        except Exception:
+            pass
+
+    def set_last_response(self, text: str) -> None:
+        try:
+            if HAS_CTK and ctk is not None:
+                self.response_box.configure(state="normal")
+                self.response_box.delete("1.0", "end")
+                self.response_box.insert("1.0", text)
+                self.response_box.configure(state="disabled")
+            else:
+                self.response_box.config(state=tk.NORMAL)
+                self.response_box.delete("1.0", tk.END)
+                self.response_box.insert(tk.END, text)
+                self.response_box.config(state=tk.DISABLED)
+        except Exception:
+            pass
+
+    def clear_steps(self) -> None:
+        try:
+            self.steps_listbox.delete(0, tk.END)
+        except Exception:
+            pass
 
 
 def build_wakeword_manager_tab(
@@ -436,11 +693,11 @@ def build_wakeword_manager_tab(
 
 
 def show_config_window(on_saved: Optional[Callable[[], None]] = None) -> None:
-    """Öffnet ein GUI-Fenster zur Konfiguration mit Tabs."""
+    """Öffnet ein GUI-Fenster zur Konfiguration mit Tabs (inkl. agent.md)."""
     config = load_config()
     logging_flag = bool(config.get("logging_enabled", True))
     window = create_toplevel(
-        title="Sprachassistent - Konfiguration", geometry="820x700"
+        title="Sprachassistent - Konfiguration", geometry="880x720"
     )
 
     header_frame = make_frame(window)
@@ -452,6 +709,7 @@ def show_config_window(on_saved: Optional[Callable[[], None]] = None) -> None:
     tabview = make_tabview(window)
     tabview.pack(fill=tk.BOTH, expand=True, padx=12, pady=8)
 
+    # TAB 1: Allgemein
     tab1 = add_tab(tabview, "📋 Allgemein")
     debug_var = tk.BooleanVar(value=bool(config.get("debug_mode", False)))
     make_checkbox(
@@ -500,6 +758,82 @@ def show_config_window(on_saved: Optional[Callable[[], None]] = None) -> None:
         placeholder=DEFAULT_OLLAMA_HOST,
     ).pack(anchor=tk.W, padx=15, pady=(0, 8))
 
+    # TAB 2: AI-Agent (agent.md)
+    tab_agent = add_tab(tabview, "🤖 AI-Agent (agent.md)")
+    make_label(
+        tab_agent,
+        text=f"Verhaltensanweisungen für den AI-Agenten ({os.path.basename(AGENT_FILE)}):",
+        font_size=14,
+        bold=True,
+    ).pack(anchor=tk.W, padx=15, pady=(12, 4))
+
+    make_label(
+        tab_agent,
+        text="Diese Regeln werden bei jeder Anfrage an das Modell als System-Anweisung mitgegeben.",
+        font_size=11,
+        text_color="#94a3b8" if HAS_CTK else "#475569",
+    ).pack(anchor=tk.W, padx=15, pady=(0, 6))
+
+    if HAS_CTK and ctk is not None:
+        agent_editor = ctk.CTkTextbox(tab_agent, font=("Courier", 11))
+    else:
+        agent_editor = tk.Text(tab_agent, font=("Courier", 11), wrap=tk.WORD)
+    agent_editor.pack(fill=tk.BOTH, expand=True, padx=15, pady=6)
+
+    def load_editor_from_disk() -> None:
+        text_val = load_agent_instructions(AGENT_FILE)
+        if HAS_CTK and ctk is not None:
+            agent_editor.delete("1.0", "end")
+            agent_editor.insert("1.0", text_val)
+        else:
+            agent_editor.delete("1.0", tk.END)
+            agent_editor.insert(tk.END, text_val)
+
+    def get_editor_text() -> str:
+        if HAS_CTK and ctk is not None:
+            return str(agent_editor.get("1.0", "end")).strip()
+        return str(agent_editor.get("1.0", tk.END)).strip()
+
+    load_editor_from_disk()
+
+    agent_btn_row = make_frame(tab_agent)
+    agent_btn_row.pack(fill=tk.X, padx=15, pady=(4, 12))
+
+    def save_agent_only() -> None:
+        if save_agent_instructions(get_editor_text(), AGENT_FILE):
+            if on_saved is not None:
+                on_saved()
+            messagebox.showinfo(
+                "✓ Gespeichert",
+                "agent.md wurde gespeichert und für den AI-Agenten geladen.",
+                parent=window,
+            )
+        else:
+            messagebox.showerror(
+                "✗ Fehler",
+                "Konnte agent.md nicht speichern.",
+                parent=window,
+            )
+
+    make_button(
+        agent_btn_row,
+        text="💾 agent.md speichern",
+        command=save_agent_only,
+        fg_color="#16a34a",
+        hover_color="#15803d",
+        width=180,
+    ).pack(side=tk.LEFT, padx=4)
+
+    make_button(
+        agent_btn_row,
+        text="🔄 Neu laden",
+        command=load_editor_from_disk,
+        fg_color="#2563eb",
+        hover_color="#1d4ed8",
+        width=130,
+    ).pack(side=tk.LEFT, padx=4)
+
+    # TAB 3: Musik-Pfade
     tab2 = add_tab(tabview, "🎵 Musik-Pfade")
     make_label(
         tab2, text="Verwalte deine Musik-Ordner:", font_size=14, bold=True
@@ -546,6 +880,7 @@ def show_config_window(on_saved: Optional[Callable[[], None]] = None) -> None:
         width=140,
     ).pack(side=tk.LEFT, padx=4)
 
+    # TAB 4: Triggerwörter
     tab3 = add_tab(tabview, "⚡ Triggerwörter")
     make_label(
         tab3,
@@ -555,7 +890,9 @@ def show_config_window(on_saved: Optional[Callable[[], None]] = None) -> None:
     ).pack(anchor=tk.W, padx=15, pady=(12, 4))
 
     _, cmd_listbox = make_listbox_with_scrollbar(tab3, height=8)
-    custom_commands: Dict[str, str] = dict(config.get("custom_commands", {}))
+    custom_commands: Dict[str, str] = normalize_custom_commands(
+        config.get("custom_commands", {})
+    )
 
     def update_cmd_listbox() -> None:
         cmd_listbox.delete(0, tk.END)
@@ -591,7 +928,7 @@ def show_config_window(on_saved: Optional[Callable[[], None]] = None) -> None:
             command_entry.insert(0, custom_commands.get(existing_trigger, ""))
 
         def save_trigger_item() -> None:
-            new_trigger = trigger_entry.get().strip().lower()
+            new_trigger = " ".join(trigger_entry.get().strip().lower().split())
             new_command = command_entry.get().strip()
             if not new_trigger or not new_command:
                 messagebox.showwarning(
@@ -649,33 +986,135 @@ def show_config_window(on_saved: Optional[Callable[[], None]] = None) -> None:
             update_cmd_listbox()
             log(f"Triggerwort gelöscht: {trigger}", enabled=logging_flag)
 
+    def import_triggers() -> None:
+        file_path = filedialog.askopenfilename(
+            title="Triggerwörter importieren",
+            parent=window,
+            filetypes=[
+                ("JSON-Dateien", "*.json"),
+                ("Text-Dateien", "*.txt"),
+                ("Alle Dateien", "*.*"),
+            ],
+        )
+        if not file_path:
+            return
+        try:
+            imported = load_custom_commands_from_file(file_path)
+            added = 0
+            updated = 0
+            for trig, cmd in imported.items():
+                if trig not in custom_commands:
+                    added += 1
+                elif custom_commands[trig] != cmd:
+                    updated += 1
+                custom_commands[trig] = cmd
+            update_cmd_listbox()
+            log(
+                f"Triggerwörter importiert aus {file_path}: {added} neu, {updated} aktualisiert",
+                enabled=logging_flag,
+            )
+            messagebox.showinfo(
+                "Import abgeschlossen",
+                f"{added} neue und {updated} aktualisierte Triggerwörter aus '{os.path.basename(file_path)}' übernommen.",
+                parent=window,
+            )
+        except Exception as e:
+            log(
+                f"Fehler beim Importieren der Triggerwörter: {e}",
+                enabled=logging_flag,
+            )
+            messagebox.showerror(
+                "Import-Fehler",
+                f"Konnte Triggerwörter nicht importieren:\n{e}",
+                parent=window,
+            )
+
+    def export_triggers() -> None:
+        if not custom_commands:
+            messagebox.showwarning(
+                "Hinweis",
+                "Keine Triggerwörter zum Exportieren vorhanden.",
+                parent=window,
+            )
+            return
+        file_path = filedialog.asksaveasfilename(
+            title="Triggerwörter exportieren",
+            parent=window,
+            defaultextension=".json",
+            initialfile="triggerwoerter.json",
+            filetypes=[
+                ("JSON-Datei", "*.json"),
+                ("Text-Datei", "*.txt"),
+            ],
+        )
+        if not file_path:
+            return
+        try:
+            export_custom_commands_to_file(file_path, custom_commands)
+            log(
+                f"Triggerwörter exportiert nach {file_path}",
+                enabled=logging_flag,
+            )
+            messagebox.showinfo(
+                "Export abgeschlossen",
+                f"Triggerwörter erfolgreich nach '{os.path.basename(file_path)}' exportiert.",
+                parent=window,
+            )
+        except Exception as e:
+            log(
+                f"Fehler beim Exportieren der Triggerwörter: {e}",
+                enabled=logging_flag,
+            )
+            messagebox.showerror(
+                "Export-Fehler",
+                f"Konnte Triggerwörter nicht exportieren:\n{e}",
+                parent=window,
+            )
+
     cmd_btn_frame = make_frame(tab3)
     cmd_btn_frame.pack(fill=tk.X, padx=15, pady=(4, 12))
     make_button(
         cmd_btn_frame,
-        text="➕ Triggerwort hinzufügen",
+        text="➕ Hinzufügen",
         command=lambda: open_trigger_editor(None),
         fg_color="#2563eb",
         hover_color="#1d4ed8",
-        width=180,
-    ).pack(side=tk.LEFT, padx=4)
+        width=125,
+    ).pack(side=tk.LEFT, padx=3)
     make_button(
         cmd_btn_frame,
         text="✏️ Bearbeiten",
         command=edit_custom_command,
         fg_color="#d97706",
         hover_color="#b45309",
-        width=120,
-    ).pack(side=tk.LEFT, padx=4)
+        width=115,
+    ).pack(side=tk.LEFT, padx=3)
     make_button(
         cmd_btn_frame,
         text="➖ Löschen",
         command=remove_custom_command,
         fg_color="#dc2626",
         hover_color="#b91c1c",
-        width=110,
-    ).pack(side=tk.LEFT, padx=4)
+        width=105,
+    ).pack(side=tk.LEFT, padx=3)
+    make_button(
+        cmd_btn_frame,
+        text="📥 Importieren",
+        command=import_triggers,
+        fg_color="#0284c7",
+        hover_color="#0369a1",
+        width=115,
+    ).pack(side=tk.LEFT, padx=3)
+    make_button(
+        cmd_btn_frame,
+        text="📤 Exportieren",
+        command=export_triggers,
+        fg_color="#7c3aed",
+        hover_color="#6d28d9",
+        width=115,
+    ).pack(side=tk.LEFT, padx=3)
 
+    # TAB 5: Wakewords
     tab4 = add_tab(tabview, "🗣️ Wakewords")
     wakewords_list = normalize_wakewords(config.get("wakewords"))
     build_wakeword_manager_tab(
@@ -689,21 +1128,25 @@ def show_config_window(on_saved: Optional[Callable[[], None]] = None) -> None:
     footer_frame.pack(fill=tk.X, side=tk.BOTTOM, padx=12, pady=(4, 12))
 
     def save_settings() -> None:
+        save_agent_instructions(get_editor_text(), AGENT_FILE)
         new_config = {
             "debug_mode": bool(debug_var.get()),
             "tts_enabled": bool(tts_var.get()),
             "logging_enabled": bool(logging_var.get()),
             "ollama_model": ollama_model_var.get().strip() or DEFAULT_OLLAMA_MODEL,
             "ollama_host": ollama_host_var.get().strip() or DEFAULT_OLLAMA_HOST,
+            "agent_file": os.path.basename(AGENT_FILE),
             "music_paths": music_paths or [DEFAULT_MUSIC_PATH],
             "wakewords": normalize_wakewords(wakewords_list),
-            "custom_commands": custom_commands,
+            "custom_commands": normalize_custom_commands(custom_commands),
         }
         if save_config(new_config, logging_enabled=new_config["logging_enabled"]):
             if on_saved is not None:
                 on_saved()
             messagebox.showinfo(
-                "✓ Erfolg", "Einstellungen gespeichert und aktiviert!", parent=window
+                "✓ Erfolg",
+                "Einstellungen und agent.md gespeichert und aktiviert!",
+                parent=window,
             )
             window.destroy()
         else:
@@ -713,13 +1156,13 @@ def show_config_window(on_saved: Optional[Callable[[], None]] = None) -> None:
 
     make_button(
         footer_frame,
-        text="💾 Speichern",
+        text="💾 Alles speichern",
         command=save_settings,
         font_size=13,
         bold=True,
         fg_color="#16a34a",
         hover_color="#15803d",
-        width=200,
+        width=210,
         height=38,
     ).pack(pady=8)
 
@@ -728,6 +1171,7 @@ def show_initial_setup_window(on_saved: Optional[Callable[[], None]] = None) -> 
     """Öffnet das Setup-Fenster beim ersten Start."""
     config = load_config()
     logging_flag = bool(config.get("logging_enabled", True))
+    load_agent_instructions(AGENT_FILE)
 
     try:
         window = create_toplevel(
@@ -844,9 +1288,12 @@ def show_initial_setup_window(on_saved: Optional[Callable[[], None]] = None) -> 
             "logging_enabled": bool(logging_var.get()),
             "ollama_model": ollama_model_var.get().strip() or DEFAULT_OLLAMA_MODEL,
             "ollama_host": config.get("ollama_host", DEFAULT_OLLAMA_HOST),
+            "agent_file": os.path.basename(AGENT_FILE),
             "music_paths": music_paths or [DEFAULT_MUSIC_PATH],
             "wakewords": normalize_wakewords(setup_wakewords),
-            "custom_commands": dict(config.get("custom_commands", {})),
+            "custom_commands": normalize_custom_commands(
+                config.get("custom_commands", {})
+            ),
         }
         if save_config(new_config, logging_enabled=new_config["logging_enabled"]):
             if on_saved is not None:
