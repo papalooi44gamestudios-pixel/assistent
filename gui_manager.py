@@ -35,18 +35,21 @@ from config_manager import (
 )
 from rezepte import format_rezept, get_rezept_zutaten, get_rezepte, ist_zahl
 
-HUD_BG = "#040812"
-HUD_PANEL = "#091324"
-HUD_PANEL_ALT = "#0d1b32"
-HUD_BORDER = "#163859"
-HUD_CYAN = "#00f0ff"
-HUD_CYAN_DIM = "#1b6b85"
-HUD_VIOLET = "#8b5cf6"
-HUD_GREEN = "#00f59b"
-HUD_AMBER = "#ffb703"
-HUD_RED = "#ff3b6b"
-HUD_TEXT = "#e6f6ff"
-HUD_MUTED = "#6f93ad"
+# Anthrazit / Dunkelblau / Rot Farbpalette
+HUD_BG = "#12161d"
+HUD_PANEL = "#191f2a"
+HUD_PANEL_ALT = "#0e1a2b"
+HUD_BORDER = "#2a3548"
+HUD_NAVY = "#132944"
+HUD_NAVY_BRIGHT = "#1d4ed8"
+HUD_BLUE_SOFT = "#38bdf8"
+HUD_RED = "#e11d48"
+HUD_RED_BRIGHT = "#fb7185"
+HUD_RED_DARK = "#4c1122"
+HUD_RED_HOVER = "#701631"
+HUD_CRIMSON_GLOW = "#f43f5e"
+HUD_TEXT = "#f1f5f9"
+HUD_MUTED = "#94a3b8"
 
 if HAS_CTK and ctk is not None:
     ctk.set_appearance_mode("dark")
@@ -145,8 +148,8 @@ def make_button(
     height: int = 34,
 ) -> Any:
     weight = "bold" if bold else "normal"
-    fill = fg_color or "#0a2540"
-    hover = hover_color or "#123a63"
+    fill = fg_color or HUD_NAVY
+    hover = hover_color or "#1c3c63"
     if HAS_CTK and ctk is not None:
         kwargs: Dict[str, Any] = {
             "text": text,
@@ -156,7 +159,7 @@ def make_button(
             "fg_color": fill,
             "hover_color": hover,
             "border_width": 1,
-            "border_color": HUD_CYAN_DIM,
+            "border_color": HUD_RED,
             "text_color": HUD_TEXT,
             "corner_radius": 8,
         }
@@ -171,8 +174,8 @@ def make_button(
         "bg": fill,
         "fg": HUD_TEXT,
         "activebackground": hover,
-        "activeforeground": HUD_CYAN,
-        "highlightbackground": HUD_CYAN_DIM,
+        "activeforeground": HUD_RED_BRIGHT,
+        "highlightbackground": HUD_RED,
         "relief": tk.FLAT,
     }
     if width > 0:
@@ -204,7 +207,7 @@ def make_entry(
         "width": max(15, width // 10),
         "bg": HUD_PANEL_ALT,
         "fg": HUD_TEXT,
-        "insertbackground": HUD_CYAN,
+        "insertbackground": HUD_RED_BRIGHT,
         "relief": tk.FLAT,
     }
     if textvariable is not None:
@@ -222,8 +225,8 @@ def make_checkbox(
             variable=variable,
             font=ctk.CTkFont(family="DejaVu Sans Mono", size=font_size),
             text_color=HUD_TEXT,
-            fg_color=HUD_CYAN,
-            hover_color=HUD_CYAN_DIM,
+            fg_color=HUD_RED,
+            hover_color=HUD_RED_HOVER,
             border_color=HUD_BORDER,
         )
     return tk.Checkbutton(
@@ -235,7 +238,7 @@ def make_checkbox(
         fg=HUD_TEXT,
         selectcolor=HUD_PANEL_ALT,
         activebackground=HUD_PANEL,
-        activeforeground=HUD_CYAN,
+        activeforeground=HUD_RED_BRIGHT,
     )
 
 
@@ -247,8 +250,8 @@ def make_tabview(parent: Any) -> Any:
             border_width=1,
             border_color=HUD_BORDER,
             segmented_button_fg_color=HUD_PANEL_ALT,
-            segmented_button_selected_color="#0e3a5e",
-            segmented_button_selected_hover_color="#154d7a",
+            segmented_button_selected_color=HUD_RED_DARK,
+            segmented_button_selected_hover_color=HUD_RED_HOVER,
             text_color=HUD_TEXT,
         )
     style = ttk.Style()
@@ -265,8 +268,8 @@ def make_tabview(parent: Any) -> Any:
     )
     style.map(
         "TNotebook.Tab",
-        background=[("selected", "#0e3a5e")],
-        foreground=[("selected", HUD_CYAN)],
+        background=[("selected", HUD_RED_DARK)],
+        foreground=[("selected", HUD_RED_BRIGHT)],
     )
     return ttk.Notebook(parent)
 
@@ -285,7 +288,7 @@ def make_listbox_with_scrollbar(
     container = make_frame(parent, fg_color=HUD_PANEL_ALT)
     container.pack(fill=tk.BOTH, expand=True, padx=14, pady=8)
 
-    sb = tk.Scrollbar(container, bg=HUD_PANEL_ALT, troughcolor=HUD_BG)
+    sb = tk.Scrollbar(container, bg=HUD_PANEL, troughcolor=HUD_BG)
     sb.pack(side=tk.RIGHT, fill=tk.Y)
 
     lb = tk.Listbox(
@@ -293,8 +296,8 @@ def make_listbox_with_scrollbar(
         font=("DejaVu Sans Mono", 10),
         yscrollcommand=sb.set,
         bg=HUD_BG,
-        fg=HUD_CYAN,
-        selectbackground="#0e3a5e",
+        fg=HUD_RED_BRIGHT,
+        selectbackground=HUD_NAVY,
         selectforeground="#ffffff",
         highlightthickness=0,
         relief=tk.FLAT,
@@ -307,7 +310,7 @@ def make_listbox_with_scrollbar(
 
 
 class ActivityMonitorWindow:
-    """Filmreife Sci-Fi-KI-HUD-Oberfläche mit animiertem Neural-/Audio-Visualizer und agent.md-Status."""
+    """HUD-Oberfläche im Anthrazit-, Rot- und Dunkelblau-Design mit animierten Audio-/Sprachwellen."""
 
     PHASES = ["LAUSCHEN", "VERSTEHEN", "AGENT / AKTION", "AUSGABE"]
 
@@ -323,7 +326,7 @@ class ActivityMonitorWindow:
         self.on_stop_all = on_stop_all
 
         self._anim_phase = 0.0
-        self._wave_color = HUD_CYAN
+        self._wave_color = HUD_RED_BRIGHT
         self._pulse_speed = 1.0
         self._active_phase_key = "LAUSCHEN"
         self._speaking_active = False
@@ -333,7 +336,7 @@ class ActivityMonitorWindow:
 
         self.window = create_toplevel(
             parent,
-            title="A.E.G.I.S. // NEURAL CORE INTERFACE",
+            title="A.E.G.I.S. // ANTHRACITE-CRIMSON-NAVY HUD",
             geometry="920x640",
         )
         self.window.protocol("WM_DELETE_WINDOW", self._on_close)
@@ -346,7 +349,7 @@ class ActivityMonitorWindow:
             text="◈ NEURAL CORE ONLINE",
             font_size=14,
             bold=True,
-            text_color=HUD_GREEN,
+            text_color=HUD_RED_BRIGHT,
             bg_color=HUD_PANEL,
         )
         self.core_indicator.pack(side=tk.LEFT, padx=14, pady=10)
@@ -356,7 +359,7 @@ class ActivityMonitorWindow:
             text="AGENT.MD: AKTIV",
             font_size=10,
             bold=True,
-            text_color=HUD_VIOLET,
+            text_color=HUD_BLUE_SOFT,
             bg_color=HUD_PANEL_ALT,
         )
         self.agent_badge.pack(side=tk.LEFT, padx=8, pady=10)
@@ -366,7 +369,7 @@ class ActivityMonitorWindow:
             text="[ BEREIT ]",
             font_size=12,
             bold=True,
-            text_color=HUD_CYAN,
+            text_color=HUD_RED_BRIGHT,
             bg_color=HUD_PANEL,
         )
         self.mode_badge.pack(side=tk.RIGHT, padx=14, pady=10)
@@ -381,7 +384,7 @@ class ActivityMonitorWindow:
             deck_inner,
             width=300,
             height=116,
-            bg=HUD_BG,
+            bg=HUD_PANEL_ALT,
             highlightbackground=HUD_BORDER,
             highlightthickness=1,
         )
@@ -404,7 +407,7 @@ class ActivityMonitorWindow:
             text="Synchronisiere Neural-Kern und agent.md...",
             font_size=14,
             bold=True,
-            text_color=HUD_CYAN,
+            text_color=HUD_RED_BRIGHT,
             bg_color=HUD_PANEL,
         )
         self.current_task_label.pack(anchor=tk.W, pady=(0, 6))
@@ -449,7 +452,7 @@ class ActivityMonitorWindow:
             text="▸ KI-ANTWORT / AGENT-AUSGABE",
             font_size=11,
             bold=True,
-            text_color=HUD_CYAN,
+            text_color=HUD_RED_BRIGHT,
             bg_color=HUD_PANEL,
         ).pack(anchor=tk.W, padx=14, pady=(10, 6))
 
@@ -492,7 +495,7 @@ class ActivityMonitorWindow:
             text="▸ AKTIONS-SEQUENZ",
             font_size=11,
             bold=True,
-            text_color=HUD_CYAN,
+            text_color=HUD_BLUE_SOFT,
             bg_color=HUD_PANEL,
         ).pack(anchor=tk.W, padx=14, pady=(10, 4))
 
@@ -505,8 +508,8 @@ class ActivityMonitorWindow:
             bottom_bar,
             text="⚙ KONFIG & AGENT.MD",
             command=self.on_open_config,
-            fg_color="#092b4a",
-            hover_color="#114370",
+            fg_color=HUD_NAVY,
+            hover_color="#1b3b63",
             width=195,
         ).pack(side=tk.LEFT, padx=(12, 6), pady=10)
 
@@ -514,8 +517,8 @@ class ActivityMonitorWindow:
             bottom_bar,
             text="◈ REZEPTE",
             command=self.on_open_rezepte,
-            fg_color="#092b4a",
-            hover_color="#114370",
+            fg_color=HUD_NAVY,
+            hover_color="#1b3b63",
             width=125,
         ).pack(side=tk.LEFT, padx=6, pady=10)
 
@@ -523,8 +526,8 @@ class ActivityMonitorWindow:
             bottom_bar,
             text="■ STOPP",
             command=self.on_stop_all,
-            fg_color="#3b0d1b",
-            hover_color="#5e1229",
+            fg_color=HUD_RED_DARK,
+            hover_color=HUD_RED_HOVER,
             width=110,
         ).pack(side=tk.LEFT, padx=6, pady=10)
 
@@ -533,7 +536,7 @@ class ActivityMonitorWindow:
             text="SEQUENZ LEEREN",
             command=self.clear_steps,
             fg_color=HUD_PANEL_ALT,
-            hover_color="#162b4a",
+            hover_color=HUD_NAVY,
             width=145,
         ).pack(side=tk.RIGHT, padx=(6, 12), pady=10)
 
@@ -549,7 +552,7 @@ class ActivityMonitorWindow:
     def refresh_agent_badge(self) -> None:
         exists = os.path.exists(AGENT_FILE)
         label = "AGENT.MD: GELADEN" if exists else "AGENT.MD: NEU ERSTELLT"
-        color = HUD_GREEN if exists else HUD_AMBER
+        color = HUD_BLUE_SOFT if exists else HUD_RED_BRIGHT
         try:
             self.agent_badge.configure(text=label, text_color=color)
         except Exception:
@@ -583,17 +586,16 @@ class ActivityMonitorWindow:
         mid_y = h // 2
 
         for gx in range(0, w + 1, 26):
-            c.create_line(gx, 0, gx, h, fill="#081629", width=1)
+            c.create_line(gx, 0, gx, h, fill="#162233", width=1)
         for gy in range(0, h + 1, 22):
-            c.create_line(0, gy, w, gy, fill="#081629", width=1)
+            c.create_line(0, gy, w, gy, fill="#162233", width=1)
 
-        # Zarte Mittellinie für die Audio-Wellen
         c.create_line(
             82,
             mid_y,
             w - 10,
             mid_y,
-            fill="#0e2942",
+            fill="#243852",
             width=1,
             dash=(3, 4),
         )
@@ -608,7 +610,7 @@ class ActivityMonitorWindow:
             cy - radius - 6,
             cx + radius + 6,
             cy + radius + 6,
-            outline="#103654",
+            outline=HUD_NAVY,
             width=1,
         )
         c.create_oval(
@@ -637,7 +639,6 @@ class ActivityMonitorWindow:
         )
         amp_scale = max(base_amp, self._voice_amp_current)
 
-        # Subtile vertikale Audio-Balken im Hintergrund
         bar_count = 18
         span = max(1, end_x - start_x)
         for b_idx in range(bar_count):
@@ -653,7 +654,7 @@ class ActivityMonitorWindow:
                 mid_y - bar_h,
                 bx,
                 mid_y + bar_h,
-                fill="#0f3554",
+                fill="#1b3554",
                 width=2,
             )
 
@@ -692,14 +693,14 @@ class ActivityMonitorWindow:
         if len(points_harmonic) >= 4:
             c.create_line(
                 points_harmonic,
-                fill=HUD_GREEN if self._speaking_active else HUD_CYAN_DIM,
+                fill=HUD_BLUE_SOFT if self._speaking_active else "#2a4d75",
                 width=1,
                 smooth=True,
             )
         if len(points_secondary) >= 4:
             c.create_line(
                 points_secondary,
-                fill=HUD_VIOLET,
+                fill=HUD_RED,
                 width=1,
                 smooth=True,
             )
@@ -742,12 +743,12 @@ class ActivityMonitorWindow:
     def _highlight_phase(self, active_phase: str) -> None:
         self._active_phase_key = active_phase
         phase_colors = {
-            "LAUSCHEN": (HUD_CYAN, 1.0),
-            "VERSTEHEN": (HUD_AMBER, 1.5),
-            "AGENT / AKTION": (HUD_VIOLET, 2.2),
-            "AUSGABE": (HUD_GREEN, 1.6),
+            "LAUSCHEN": (HUD_RED_BRIGHT, 1.0),
+            "VERSTEHEN": (HUD_BLUE_SOFT, 1.5),
+            "AGENT / AKTION": (HUD_CRIMSON_GLOW, 2.2),
+            "AUSGABE": ("#60a5fa", 1.6),
         }
-        accent, speed = phase_colors.get(active_phase, (HUD_CYAN, 1.0))
+        accent, speed = phase_colors.get(active_phase, (HUD_RED_BRIGHT, 1.0))
         self._wave_color = accent
         self._pulse_speed = speed
 
@@ -838,7 +839,7 @@ def build_wakeword_manager_tab(
         text="Wakewords verwalten (z. B. 'hey computer'):",
         font_size=14,
         bold=True,
-        text_color=HUD_CYAN,
+        text_color=HUD_RED_BRIGHT,
     ).pack(anchor=tk.W, padx=15, pady=(12, 4))
 
     _, ww_listbox = make_listbox_with_scrollbar(parent, height=8)
@@ -905,8 +906,8 @@ def build_wakeword_manager_tab(
             text="✓ Speichern",
             command=save_ww,
             bold=True,
-            fg_color="#093b2a",
-            hover_color="#0e573e",
+            fg_color=HUD_NAVY,
+            hover_color="#1b3b63",
             width=180,
         ).pack(pady=14)
 
@@ -1009,8 +1010,8 @@ def build_wakeword_manager_tab(
         btn_row,
         text="➕ Erstellen",
         command=lambda: open_ww_dialog(None),
-        fg_color="#093b2a",
-        hover_color="#0e573e",
+        fg_color=HUD_NAVY,
+        hover_color="#1b3b63",
         width=110,
     ).pack(side=tk.LEFT, padx=4)
 
@@ -1018,8 +1019,8 @@ def build_wakeword_manager_tab(
         btn_row,
         text="✏️ Bearbeiten",
         command=edit_ww,
-        fg_color="#3b2c09",
-        hover_color="#5c440e",
+        fg_color="#2a1d2e",
+        hover_color="#3f2842",
         width=110,
     ).pack(side=tk.LEFT, padx=4)
 
@@ -1027,8 +1028,8 @@ def build_wakeword_manager_tab(
         btn_row,
         text="➖ Löschen",
         command=delete_ww,
-        fg_color="#3b0d1b",
-        hover_color="#5e1229",
+        fg_color=HUD_RED_DARK,
+        hover_color=HUD_RED_HOVER,
         width=100,
     ).pack(side=tk.LEFT, padx=4)
 
@@ -1036,8 +1037,8 @@ def build_wakeword_manager_tab(
         btn_row,
         text="📥 Importieren",
         command=import_ww,
-        fg_color="#092b4a",
-        hover_color="#114370",
+        fg_color=HUD_NAVY,
+        hover_color="#1b3b63",
         width=115,
     ).pack(side=tk.LEFT, padx=4)
 
@@ -1046,8 +1047,8 @@ def build_wakeword_manager_tab(
             btn_row,
             text="📤 Exportieren",
             command=export_ww,
-            fg_color="#28164d",
-            hover_color="#3d2275",
+            fg_color=HUD_RED_DARK,
+            hover_color=HUD_RED_HOVER,
             width=115,
         ).pack(side=tk.LEFT, padx=4)
 
@@ -1067,7 +1068,7 @@ def show_config_window(on_saved: Optional[Callable[[], None]] = None) -> None:
         text="◈ SYSTEM-KONFIGURATION",
         font_size=17,
         bold=True,
-        text_color=HUD_CYAN,
+        text_color=HUD_RED_BRIGHT,
     ).pack(pady=10)
 
     tabview = make_tabview(window)
@@ -1096,7 +1097,11 @@ def show_config_window(on_saved: Optional[Callable[[], None]] = None) -> None:
     ).pack(anchor=tk.W, padx=15, pady=8)
 
     make_label(
-        tab1, text="Piper Sprachmodell (.onnx):", font_size=12, bold=True, text_color=HUD_CYAN
+        tab1,
+        text="Piper Sprachmodell (.onnx):",
+        font_size=12,
+        bold=True,
+        text_color=HUD_BLUE_SOFT,
     ).pack(anchor=tk.W, padx=15, pady=(12, 4))
     piper_model_var = tk.StringVar(
         value=config.get("piper_model", DEFAULT_PIPER_MODEL)
@@ -1123,13 +1128,17 @@ def show_config_window(on_saved: Optional[Callable[[], None]] = None) -> None:
         piper_row,
         text="📂 Datei",
         command=choose_piper_model,
-        fg_color="#092b4a",
-        hover_color="#114370",
+        fg_color=HUD_NAVY,
+        hover_color="#1b3b63",
         width=95,
     ).pack(side=tk.LEFT, padx=(0, 8), pady=8)
 
     make_label(
-        tab1, text="Ollama-Modell:", font_size=12, bold=True, text_color=HUD_CYAN
+        tab1,
+        text="Ollama-Modell:",
+        font_size=12,
+        bold=True,
+        text_color=HUD_BLUE_SOFT,
     ).pack(anchor=tk.W, padx=15, pady=(8, 4))
     ollama_model_var = tk.StringVar(
         value=config.get("ollama_model", DEFAULT_OLLAMA_MODEL)
@@ -1142,7 +1151,11 @@ def show_config_window(on_saved: Optional[Callable[[], None]] = None) -> None:
     ).pack(anchor=tk.W, padx=15, pady=(0, 8))
 
     make_label(
-        tab1, text="Ollama-Host:", font_size=12, bold=True, text_color=HUD_CYAN
+        tab1,
+        text="Ollama-Host:",
+        font_size=12,
+        bold=True,
+        text_color=HUD_BLUE_SOFT,
     ).pack(anchor=tk.W, padx=15, pady=(6, 4))
     ollama_host_var = tk.StringVar(
         value=config.get("ollama_host", DEFAULT_OLLAMA_HOST)
@@ -1160,7 +1173,7 @@ def show_config_window(on_saved: Optional[Callable[[], None]] = None) -> None:
         text=f"Verhaltensanweisungen für den AI-Agenten ({os.path.basename(AGENT_FILE)}):",
         font_size=13,
         bold=True,
-        text_color=HUD_CYAN,
+        text_color=HUD_RED_BRIGHT,
     ).pack(anchor=tk.W, padx=15, pady=(12, 4))
 
     make_label(
@@ -1228,8 +1241,8 @@ def show_config_window(on_saved: Optional[Callable[[], None]] = None) -> None:
         agent_btn_row,
         text="💾 agent.md speichern",
         command=save_agent_only,
-        fg_color="#093b2a",
-        hover_color="#0e573e",
+        fg_color=HUD_RED_DARK,
+        hover_color=HUD_RED_HOVER,
         width=185,
     ).pack(side=tk.LEFT, padx=4)
 
@@ -1237,8 +1250,8 @@ def show_config_window(on_saved: Optional[Callable[[], None]] = None) -> None:
         agent_btn_row,
         text="🔄 Neu laden",
         command=load_editor_from_disk,
-        fg_color="#092b4a",
-        hover_color="#114370",
+        fg_color=HUD_NAVY,
+        hover_color="#1b3b63",
         width=130,
     ).pack(side=tk.LEFT, padx=4)
 
@@ -1248,7 +1261,7 @@ def show_config_window(on_saved: Optional[Callable[[], None]] = None) -> None:
         text="Verwalte deine Musik-Ordner:",
         font_size=13,
         bold=True,
-        text_color=HUD_CYAN,
+        text_color=HUD_RED_BRIGHT,
     ).pack(anchor=tk.W, padx=15, pady=(12, 4))
 
     _, paths_listbox = make_listbox_with_scrollbar(tab2, height=8)
@@ -1279,16 +1292,16 @@ def show_config_window(on_saved: Optional[Callable[[], None]] = None) -> None:
         path_btn_frame,
         text="➕ Pfad hinzufügen",
         command=add_path,
-        fg_color="#093b2a",
-        hover_color="#0e573e",
+        fg_color=HUD_NAVY,
+        hover_color="#1b3b63",
         width=155,
     ).pack(side=tk.LEFT, padx=4)
     make_button(
         path_btn_frame,
         text="➖ Pfad löschen",
         command=remove_path,
-        fg_color="#3b0d1b",
-        hover_color="#5e1229",
+        fg_color=HUD_RED_DARK,
+        hover_color=HUD_RED_HOVER,
         width=140,
     ).pack(side=tk.LEFT, padx=4)
 
@@ -1298,7 +1311,7 @@ def show_config_window(on_saved: Optional[Callable[[], None]] = None) -> None:
         text="Eigene Triggerwörter und Befehle verwalten:",
         font_size=13,
         bold=True,
-        text_color=HUD_CYAN,
+        text_color=HUD_RED_BRIGHT,
     ).pack(anchor=tk.W, padx=15, pady=(12, 4))
 
     _, cmd_listbox = make_listbox_with_scrollbar(tab3, height=8)
@@ -1371,8 +1384,8 @@ def show_config_window(on_saved: Optional[Callable[[], None]] = None) -> None:
             text="✓ Speichern",
             command=save_trigger_item,
             bold=True,
-            fg_color="#093b2a",
-            hover_color="#0e573e",
+            fg_color=HUD_NAVY,
+            hover_color="#1b3b63",
             width=180,
         ).pack(pady=14)
 
@@ -1489,40 +1502,40 @@ def show_config_window(on_saved: Optional[Callable[[], None]] = None) -> None:
         cmd_btn_frame,
         text="➕ Hinzufügen",
         command=lambda: open_trigger_editor(None),
-        fg_color="#092b4a",
-        hover_color="#114370",
+        fg_color=HUD_NAVY,
+        hover_color="#1b3b63",
         width=125,
     ).pack(side=tk.LEFT, padx=3)
     make_button(
         cmd_btn_frame,
         text="✏️ Bearbeiten",
         command=edit_custom_command,
-        fg_color="#3b2c09",
-        hover_color="#5c440e",
+        fg_color="#2a1d2e",
+        hover_color="#3f2842",
         width=115,
     ).pack(side=tk.LEFT, padx=3)
     make_button(
         cmd_btn_frame,
         text="➖ Löschen",
         command=remove_custom_command,
-        fg_color="#3b0d1b",
-        hover_color="#5e1229",
+        fg_color=HUD_RED_DARK,
+        hover_color=HUD_RED_HOVER,
         width=105,
     ).pack(side=tk.LEFT, padx=3)
     make_button(
         cmd_btn_frame,
         text="📥 Importieren",
         command=import_triggers,
-        fg_color="#092b4a",
-        hover_color="#114370",
+        fg_color=HUD_NAVY,
+        hover_color="#1b3b63",
         width=115,
     ).pack(side=tk.LEFT, padx=3)
     make_button(
         cmd_btn_frame,
         text="📤 Exportieren",
         command=export_triggers,
-        fg_color="#28164d",
-        hover_color="#3d2275",
+        fg_color=HUD_RED_DARK,
+        hover_color=HUD_RED_HOVER,
         width=115,
     ).pack(side=tk.LEFT, padx=3)
 
@@ -1572,8 +1585,8 @@ def show_config_window(on_saved: Optional[Callable[[], None]] = None) -> None:
         command=save_settings,
         font_size=12,
         bold=True,
-        fg_color="#093b2a",
-        hover_color="#0e573e",
+        fg_color=HUD_RED_DARK,
+        hover_color=HUD_RED_HOVER,
         width=215,
         height=38,
     ).pack(pady=8)
@@ -1601,7 +1614,7 @@ def show_initial_setup_window(on_saved: Optional[Callable[[], None]] = None) -> 
         text="◈ INITIALISIERUNG // ERSTER SETUP",
         font_size=17,
         bold=True,
-        text_color=HUD_CYAN,
+        text_color=HUD_RED_BRIGHT,
     ).pack(pady=8)
 
     make_label(
@@ -1627,7 +1640,11 @@ def show_initial_setup_window(on_saved: Optional[Callable[[], None]] = None) -> 
     ).pack(anchor=tk.W, padx=15, pady=8)
 
     make_label(
-        tab1, text="Piper Sprachmodell (.onnx):", font_size=12, bold=True, text_color=HUD_CYAN
+        tab1,
+        text="Piper Sprachmodell (.onnx):",
+        font_size=12,
+        bold=True,
+        text_color=HUD_BLUE_SOFT,
     ).pack(anchor=tk.W, padx=15, pady=(10, 4))
     piper_model_var = tk.StringVar(
         value=config.get("piper_model", DEFAULT_PIPER_MODEL)
@@ -1640,7 +1657,11 @@ def show_initial_setup_window(on_saved: Optional[Callable[[], None]] = None) -> 
     ).pack(anchor=tk.W, padx=15, pady=(0, 8))
 
     make_label(
-        tab1, text="Ollama-Modell:", font_size=12, bold=True, text_color=HUD_CYAN
+        tab1,
+        text="Ollama-Modell:",
+        font_size=12,
+        bold=True,
+        text_color=HUD_BLUE_SOFT,
     ).pack(anchor=tk.W, padx=15, pady=(10, 4))
     ollama_model_var = tk.StringVar(
         value=config.get("ollama_model", DEFAULT_OLLAMA_MODEL)
@@ -1658,7 +1679,7 @@ def show_initial_setup_window(on_saved: Optional[Callable[[], None]] = None) -> 
         text="Verwalte deine Musik-Ordner:",
         font_size=13,
         bold=True,
-        text_color=HUD_CYAN,
+        text_color=HUD_RED_BRIGHT,
     ).pack(anchor=tk.W, padx=15, pady=(12, 4))
 
     _, paths_listbox = make_listbox_with_scrollbar(tab2, height=7)
@@ -1689,16 +1710,16 @@ def show_initial_setup_window(on_saved: Optional[Callable[[], None]] = None) -> 
         path_btn_frame,
         text="➕ Pfad hinzufügen",
         command=add_path,
-        fg_color="#093b2a",
-        hover_color="#0e573e",
+        fg_color=HUD_NAVY,
+        hover_color="#1b3b63",
         width=155,
     ).pack(side=tk.LEFT, padx=4)
     make_button(
         path_btn_frame,
         text="➖ Pfad löschen",
         command=remove_path,
-        fg_color="#3b0d1b",
-        hover_color="#5e1229",
+        fg_color=HUD_RED_DARK,
+        hover_color=HUD_RED_HOVER,
         width=140,
     ).pack(side=tk.LEFT, padx=4)
 
@@ -1749,8 +1770,8 @@ def show_initial_setup_window(on_saved: Optional[Callable[[], None]] = None) -> 
         command=save_settings,
         font_size=12,
         bold=True,
-        fg_color="#093b2a",
-        hover_color="#0e573e",
+        fg_color=HUD_RED_DARK,
+        hover_color=HUD_RED_HOVER,
         width=220,
         height=38,
     ).pack(pady=8)
@@ -1766,7 +1787,7 @@ def show_rezepte_gui(logging_enabled: bool = True) -> bool:
         text="Wähle ein Rezept:",
         font_size=13,
         bold=True,
-        text_color=HUD_CYAN,
+        text_color=HUD_RED_BRIGHT,
     ).pack(pady=10)
 
     _, listbox = make_listbox_with_scrollbar(root_win, height=6)
@@ -1841,8 +1862,8 @@ def show_rezepte_gui(logging_enabled: bool = True) -> bool:
         root_win,
         text="Rezept anzeigen",
         command=on_select,
-        fg_color="#092b4a",
-        hover_color="#114370",
+        fg_color=HUD_NAVY,
+        hover_color="#1b3b63",
         width=180,
     ).pack(pady=10)
 
@@ -1889,8 +1910,8 @@ def show_rezept_result_window(
         command=window.destroy,
         font_size=12,
         bold=True,
-        fg_color="#3b0d1b",
-        hover_color="#5e1229",
+        fg_color=HUD_RED_DARK,
+        hover_color=HUD_RED_HOVER,
         height=40,
     ).pack(fill=tk.X, padx=12, pady=12)
 
