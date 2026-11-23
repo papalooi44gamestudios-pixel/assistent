@@ -1,16 +1,24 @@
-# list_models.py
-import google.generativeai as genai
 import os
+import ollama
+
+host = os.environ.get("OLLAMA_HOST", "http://127.0.0.1:11434")
 
 try:
-    GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
-    if not GEMINI_API_KEY:
-        print("Fehler: GEMINI_API_KEY Umgebungsvariable nicht gesetzt.")
-    else:
-        genai.configure(api_key=GEMINI_API_KEY)
-        print("Verfügbare Modelle, die 'generateContent' unterstützen:")
-        for m in genai.list_models():
-            if 'generateContent' in m.supported_generation_methods:
-                print(m.name)
+    client = ollama.Client(host=host)
+    listing = client.list()
+    models = (
+        listing.get("models", [])
+        if isinstance(listing, dict)
+        else getattr(listing, "models", [])
+    )
+    print(f"Verfügbare lokale Ollama-Modelle ({host}):")
+    for m in models:
+        name = (
+            m.get("model") or m.get("name")
+            if isinstance(m, dict)
+            else (getattr(m, "model", None) or getattr(m, "name", None))
+        )
+        if name:
+            print(f"- {name}")
 except Exception as e:
-    print(f"Ein Fehler ist aufgetreten: {e}")
+    print(f"Fehler beim Abrufen der Ollama-Modelle: {e}")

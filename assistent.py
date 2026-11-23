@@ -7,6 +7,7 @@ WICHTIG: Konfiguration und Einstellungen
 • DEBUG-Modus: Wird IMMER aus config.json geladen (nicht im Code änderbar)
 • TTS-Einstellung: Wird IMMER aus config.json geladen (nicht im Code änderbar)
 • Musik-Pfade: Werden IMMER aus config.json geladen
+• Wakewords: Werden IMMER aus config.json geladen
 
 Änderungen sind ONLY möglich durch:
 1. /config Befehl im DEBUG-Modus (GUI-Fenster)
@@ -16,893 +17,715 @@ Debug-Befehle (nur im DEBUG-Modus verfügbar):
 • /config - Öffnet Konfigurationsfenster
 • /test - Führt automatisierten Test durch
 • /delete - Löscht Test-Log-Dateien
-
-Verbindung bei jedem Start:
-- config.json wird geladen
-- DEBUG und TTS_ENABLED werden gesetzt
-- Musik-Pfade werden aus config geladen
+• /help - Zeigt Hilfe an
 """
 
-import os
-import subprocess
-import vosk
-import json
 import datetime
-import random
-import shutil
-import threading
-from playsound import playsound
-from rezepte import get_rezepte, get_rezept_zutaten, format_rezept, list_rezepte_text, ist_zahl
-import tkinter as tk
-from tkinter import simpledialog, messagebox, filedialog
+import json
+import os
 import queue
-import time
+import random
+import select
+import shutil
+import subprocess
 import sys
-import google.generativeai as genai
+import threading
+import time
+import tkinter as tk
+from tkinter import filedialog, messagebox, simpledialog, ttk
+from typing import Any, Dict, List, Optional
+
+import ollama
+import vosk
 from gtts import gTTS
 
-# -------------------------------
-# Gemini API-Konfiguration
-# -------------------------------
-GEMINI_API_KEY = None
+from rezepte import format_rezept, get_rezept_zutaten, get_rezepte, ist_zahl
 
-def setup_gemini_api():
-    """Konfiguriert die Gemini API mit dem Key aus Umgebungsvariable oder config.json."""
-    global GEMINI_API_KEY
-    
-    # Versuche zuerst aus Umgebungsvariable zu laden
-    GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
-    
-    # Falls nicht in Umgebungsvariable, versuche aus config.json zu laden
-    if not GEMINI_API_KEY:
-        try:
-            config = load_config()
-            GEMINI_API_KEY = config.get("gemini_api_key", "")
-        except:
-            pass
-    
-    # Wenn noch immer kein Key, zeige Warnung
-    if not GEMINI_API_KEY:
-        print("WARNUNG: Gemini API-Key nicht konfiguriert.")
-        print("Setze GEMINI_API_KEY als Umgebungsvariable oder füge ihn in /config hinzu.")
-    else:
-        try:
-            genai.configure(api_key=GEMINI_API_KEY)
-            print("Gemini API erfolgreich konfiguriert.")
-        except Exception as e:
-            print(f"Fehler bei der Konfiguration der Gemini API: {e}")
+# -------------------------------
+# Basis-Pfade & Standardwerte
+# -------------------------------
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+CONFIG_FILE = os.path.join(BASE_DIR, "config.json")
+LOG_FILE = os.path.join(BASE_DIR, "sprachlog.txt")
+DEFAULT_MUSIC_PATH = os.path.expanduser("~/Musik")
+FALLBACK_MUSIC_PATH = os.path.expanduser("~/musik")
+PODCAST_DIR = os.path.expanduser("~/Musik/nerdpodcast.de")
 
-# API beim Start konfigurieren
+DEFAULT_OLLAMA_HOST = "http://127.0.0.1:11434"
+DEFAULT_OLLAMA_MODEL = "deepseek-coder:latest"
+DEFAULT_WAKEWORDS: List[str] = ["hey computer"]
+
+
+# -------------------------------
+# Ollama-Modul (extern oder Fallback)
+# -------------------------------
 try:
-    setup_gemini_api()
-except Exception as e:
-    print(f"Fehler bei der Gemini-Initialisierung: {e}")
+    from ollama_modul import OllamaModule as _ExternalOllamaModule  # type: ignore[import-not-found]
+except ImportError:
+    _ExternalOllamaModule = None
 
-# -------------------------------
-# Debug-Modus (wird IMMER aus config.json geladen - nicht im Code änderbar!)
-# Änderungen NUR über /config Befehl oder direkt in config.json möglich
-# -------------------------------
-DEBUG = True  # Wird beim Start durch load_config() überschrieben
 
-# -------------------------------
-# Konfigurationsverwaltung (MUSS VOR ALLEN ANDEREN FUNKTIONEN KOMMEN)
-# -------------------------------
-CONFIG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.json")
-DEFAULT_MUSIC_PATH = os.path.expanduser("~/musik")
+class OllamaModule:
+    """Wiederverwendbares Modul für lokale Ollama-Anfragen mit Standardmodell deepseek-coder:latest."""
 
-def load_config():
-    """Lädt die Konfiguration aus config.json."""
-    if os.path.exists(CONFIG_FILE):
+    def __init__(
+        self,
+        model: Optional[str] = None,
+        host: Optional[str] = None,
+        system_prompt: Optional[str] = None,
+        temperature: float = 0.3,
+        num_predict: int = 256,
+    ) -> None:
+        self.host = (
+            host
+            or os.environ.get("OLLAMA_HOST")
+            or DEFAULT_OLLAMA_HOST
+        ).strip()
+        self.model = (
+            model
+            or os.environ.get("OLLAMA_MODEL")
+            or DEFAULT_OLLAMA_MODEL
+        ).strip()
+        self.temperature = temperature
+        self.num_predict = num_predict
+        self.system_prompt = system_prompt or (
+            "Du bist ein hilfreicher Assistent mit Fokus auf Code, Linux und Technik. "
+            "Antworte kurz, direkt und präzise in maximal 2-3 Sätzen."
+        )
+        self.client = ollama.Client(host=self.host)
+
+    def configure(
+        self,
+        model: Optional[str] = None,
+        host: Optional[str] = None,
+        temperature: Optional[float] = None,
+        num_predict: Optional[int] = None,
+        system_prompt: Optional[str] = None,
+    ) -> None:
+        if host:
+            self.host = host.strip()
+            self.client = ollama.Client(host=self.host)
+        if model:
+            self.model = model.strip()
+        if temperature is not None:
+            self.temperature = temperature
+        if num_predict is not None:
+            self.num_predict = num_predict
+        if system_prompt is not None:
+            self.system_prompt = system_prompt
+
+    def is_available(self) -> bool:
         try:
-            with open(CONFIG_FILE, 'r', encoding='utf-8') as f:
-                return json.load(f)
-        except Exception as e:
-            print(f"Fehler beim Laden der Konfiguration: {e}")
-    
-    # Standard-Konfiguration (beim ersten Start)
+            self.client.list()
+            return True
+        except Exception:
+            return False
+
+    def has_model(self, model_name: Optional[str] = None) -> bool:
+        target = (model_name or self.model).strip()
+        try:
+            listing = self.client.list()
+            models = (
+                listing.get("models", [])
+                if isinstance(listing, dict)
+                else getattr(listing, "models", [])
+            )
+            for entry in models:
+                name = (
+                    entry.get("model") or entry.get("name")
+                    if isinstance(entry, dict)
+                    else (getattr(entry, "model", None) or getattr(entry, "name", None))
+                )
+                if not name:
+                    continue
+                if name == target or name.split(":")[0] == target.split(":")[0]:
+                    return True
+            return False
+        except Exception:
+            return False
+
+    def chat(
+        self,
+        messages: List[Dict[str, str]],
+        model: Optional[str] = None,
+        temperature: Optional[float] = None,
+        num_predict: Optional[int] = None,
+    ) -> str:
+        target_model = (model or self.model).strip()
+        temp = self.temperature if temperature is None else temperature
+        max_tokens = self.num_predict if num_predict is None else num_predict
+
+        response: Any = self.client.chat(
+            model=target_model,
+            messages=messages,
+            options={
+                "temperature": temp,
+                "num_predict": max_tokens,
+            },
+        )
+
+        if isinstance(response, dict):
+            return ((response.get("message") or {}).get("content") or "").strip()
+
+        msg = getattr(response, "message", None)
+        return (getattr(msg, "content", "") or "").strip()
+
+    def ask(
+        self,
+        prompt: str,
+        system_prompt: Optional[str] = None,
+        model: Optional[str] = None,
+    ) -> str:
+        sys_text = self.system_prompt if system_prompt is None else system_prompt
+        messages: List[Dict[str, str]] = []
+        if sys_text:
+            messages.append({"role": "system", "content": sys_text})
+        messages.append({"role": "user", "content": prompt})
+        return self.chat(messages=messages, model=model)
+
+
+ActiveOllamaClass = _ExternalOllamaModule or OllamaModule
+
+ollama_bot = ActiveOllamaClass(
+    model=DEFAULT_OLLAMA_MODEL,
+    host=DEFAULT_OLLAMA_HOST,
+    system_prompt=(
+        "Du bist ein hilfreicher Assistent mit Fokus auf Code, Linux und Technik. "
+        "Antworte kurz, direkt und präzise in maximal 2-3 Sätzen. "
+        "Wenn möglich, nutze Stichwörter statt langer Erklärungen."
+    ),
+    temperature=0.3,
+    num_predict=256,
+)
+
+
+# -------------------------------
+# Konfigurationsverwaltung
+# -------------------------------
+def get_default_config() -> Dict[str, Any]:
+    """Liefert die Standard-Konfiguration."""
     return {
-        "debug_mode": False,  # Normale Nutzer starten im Sprach-Modus (nicht DEBUG)
+        "debug_mode": False,
         "tts_enabled": True,
         "logging_enabled": True,
+        "ollama_model": DEFAULT_OLLAMA_MODEL,
+        "ollama_host": DEFAULT_OLLAMA_HOST,
         "music_paths": [DEFAULT_MUSIC_PATH],
-        "custom_commands": {}  # Format: {"befehlswort": "shell_command"}
+        "wakewords": list(DEFAULT_WAKEWORDS),
+        "custom_commands": {},
     }
 
-def save_config(config):
+
+def normalize_wakewords(raw_wakewords: Any) -> List[str]:
+    """Bereinigt und dedupliziert Wakewords in Kleinschreibung."""
+    result: List[str] = []
+    if isinstance(raw_wakewords, list):
+        for item in raw_wakewords:
+            if not isinstance(item, str):
+                continue
+            cleaned = " ".join(item.strip().lower().split())
+            if cleaned and cleaned not in result:
+                result.append(cleaned)
+    return result if result else list(DEFAULT_WAKEWORDS)
+
+
+def load_wakewords_from_file(file_path: str) -> List[str]:
+    """Lädt Wakewords aus einer .json- oder .txt-Datei."""
+    if not file_path or not os.path.exists(file_path):
+        raise FileNotFoundError(f"Datei nicht gefunden: {file_path}")
+
+    with open(file_path, "r", encoding="utf-8") as f:
+        content = f.read().strip()
+
+    if not content:
+        return []
+
+    if file_path.lower().endswith(".json"):
+        data = json.loads(content)
+        if isinstance(data, dict):
+            candidates = data.get("wakewords", [])
+        elif isinstance(data, list):
+            candidates = data
+        else:
+            raise ValueError("JSON muss eine Liste oder ein Objekt mit 'wakewords' sein.")
+        if not isinstance(candidates, list):
+            raise ValueError("Ungültiges Format für 'wakewords' in JSON.")
+        imported: List[str] = []
+        for item in candidates:
+            if isinstance(item, str):
+                cleaned = " ".join(item.strip().lower().split())
+                if cleaned and cleaned not in imported:
+                    imported.append(cleaned)
+        return imported
+
+    imported_txt: List[str] = []
+    for line in content.splitlines():
+        cleaned = " ".join(line.strip().lower().split())
+        if cleaned and not cleaned.startswith("#") and cleaned not in imported_txt:
+            imported_txt.append(cleaned)
+    return imported_txt
+
+
+def export_wakewords_to_file(file_path: str, wakewords: List[str]) -> None:
+    """Exportiert Wakewords als .json oder .txt."""
+    cleaned_list = normalize_wakewords(wakewords)
+    with open(file_path, "w", encoding="utf-8") as f:
+        if file_path.lower().endswith(".json"):
+            json.dump({"wakewords": cleaned_list}, f, indent=4, ensure_ascii=False)
+        else:
+            f.write("\n".join(cleaned_list) + ("\n" if cleaned_list else ""))
+
+
+def get_configured_wakewords() -> List[str]:
+    """Liefert die aktuell in config.json gespeicherten Wakewords."""
+    cfg = load_config()
+    return normalize_wakewords(cfg.get("wakewords"))
+
+
+def load_config() -> Dict[str, Any]:
+    """Lädt die Konfiguration aus config.json und füllt fehlende Standardwerte auf."""
+    cfg = get_default_config()
+    if os.path.exists(CONFIG_FILE):
+        try:
+            with open(CONFIG_FILE, "r", encoding="utf-8") as f:
+                loaded = json.load(f)
+            if isinstance(loaded, dict):
+                for key, default_val in cfg.items():
+                    if key not in loaded or loaded[key] is None:
+                        loaded[key] = default_val
+                if not loaded.get("music_paths"):
+                    loaded["music_paths"] = [DEFAULT_MUSIC_PATH]
+                loaded["wakewords"] = normalize_wakewords(loaded.get("wakewords"))
+                return loaded
+        except Exception as e:
+            print(f"Fehler beim Laden der Konfiguration: {e}")
+    return cfg
+
+
+def save_config(config: Dict[str, Any]) -> bool:
     """Speichert die Konfiguration in config.json."""
     try:
-        with open(CONFIG_FILE, 'w', encoding='utf-8') as f:
-            json.dump(config, f, indent=4, ensure_ascii=False)
+        to_save = dict(config)
+        to_save["wakewords"] = normalize_wakewords(to_save.get("wakewords"))
+        with open(CONFIG_FILE, "w", encoding="utf-8") as f:
+            json.dump(to_save, f, indent=4, ensure_ascii=False)
         log(f"Konfiguration gespeichert in {CONFIG_FILE}")
         return True
     except Exception as e:
         log(f"Fehler beim Speichern der Konfiguration: {e}")
         return False
 
-def reload_config():
-    """Lädt die Konfiguration neu und aktualisiert globale Variablen."""
+
+def setup_ollama() -> None:
+    """Aktualisiert das Ollama-Modul anhand der Konfiguration und Umgebungsvariablen."""
+    config = load_config()
+    host = (
+        os.environ.get("OLLAMA_HOST")
+        or config.get("ollama_host")
+        or DEFAULT_OLLAMA_HOST
+    ).strip()
+    model = (
+        os.environ.get("OLLAMA_MODEL")
+        or config.get("ollama_model")
+        or DEFAULT_OLLAMA_MODEL
+    ).strip()
+
+    if hasattr(ollama_bot, "configure"):
+        ollama_bot.configure(model=model, host=host)
+    else:
+        ollama_bot.host = host
+        ollama_bot.model = model
+        ollama_bot.client = ollama.Client(host=host)
+
+    print(f"Ollama konfiguriert: Host={host}, Modell={model}")
+
+
+# Initiale Konfiguration laden
+_initial_config = load_config()
+DEBUG = bool(_initial_config.get("debug_mode", False))
+TTS_ENABLED = bool(_initial_config.get("tts_enabled", True))
+LOGGING_ENABLED = bool(_initial_config.get("logging_enabled", True))
+print(
+    f"[BOOT] Konfiguration geladen: DEBUG={DEBUG}, "
+    f"TTS_ENABLED={TTS_ENABLED}, LOGGING={LOGGING_ENABLED}"
+)
+
+try:
+    setup_ollama()
+except Exception as e:
+    print(f"Fehler bei der Ollama-Initialisierung: {e}")
+
+
+def reload_config() -> None:
+    """Lädt die Konfiguration neu und aktualisiert globale Variablen sowie Ollama."""
     global DEBUG, TTS_ENABLED, LOGGING_ENABLED
     config = load_config()
-    DEBUG = config.get("debug_mode", False)
-    TTS_ENABLED = config.get("tts_enabled", True)
-    LOGGING_ENABLED = config.get("logging_enabled", True)
+    DEBUG = bool(config.get("debug_mode", False))
+    TTS_ENABLED = bool(config.get("tts_enabled", True))
+    LOGGING_ENABLED = bool(config.get("logging_enabled", True))
+    setup_ollama()
     try:
-        log(f"Konfiguration neu geladen: DEBUG={DEBUG}, TTS={TTS_ENABLED}, LOGGING={LOGGING_ENABLED}")
-    except:
-        print(f"Konfiguration neu geladen: DEBUG={DEBUG}, TTS={TTS_ENABLED}, LOGGING={LOGGING_ENABLED}")
+        log(
+            f"Konfiguration neu geladen: DEBUG={DEBUG}, TTS={TTS_ENABLED}, "
+            f"LOGGING={LOGGING_ENABLED}, MODEL={ollama_bot.model}"
+        )
+    except Exception:
+        print(
+            f"Konfiguration neu geladen: DEBUG={DEBUG}, TTS={TTS_ENABLED}, "
+            f"LOGGING={LOGGING_ENABLED}, MODEL={ollama_bot.model}"
+        )
 
-# Konfiguration beim Start laden und DEBUG-Modus setzen
-_initial_config = load_config()
-DEBUG = _initial_config.get("debug_mode", False)  # Standard: False (Sprach-Modus)
-TTS_ENABLED = _initial_config.get("tts_enabled", True)
-LOGGING_ENABLED = _initial_config.get("logging_enabled", True)
-print(f"[BOOT] Konfiguration geladen: DEBUG={DEBUG}, TTS_ENABLED={TTS_ENABLED}, LOGGING={LOGGING_ENABLED}")
-
-# -------------------------------
-# TTS-Steuerung
-# -------------------------------
-tts_stop = threading.Event()  # Event zum Stoppen der TTS
-tts_thread = None  # Thread für TTS-Wiedergabe
 
 # -------------------------------
-# Text-to-Speech
+# Prozess- & Shutdown-Helfer
 # -------------------------------
-def speak(text):
+shutdown_event = threading.Event()
+
+
+def stop_proc(proc: Optional[subprocess.Popen]) -> None:
+    """Beendet einen laufenden Subprozess sauber."""
+    if proc is None:
+        return
+    try:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=1)
+            except Exception:
+                proc.kill()
+                try:
+                    proc.wait(timeout=1)
+                except Exception:
+                    pass
+    except Exception:
+        pass
+
+
+def read_stdin_line(prompt: str, timeout: float = 0.5) -> Optional[str]:
+    """Liest eine Zeile von stdin mit Timeout für unterbrechbare Loops."""
+    sys.stdout.write(prompt)
+    sys.stdout.flush()
+
+    if shutdown_event.is_set():
+        return None
+
+    try:
+        readable, _, _ = select.select([sys.stdin], [], [], timeout)
+    except (ValueError, OSError):
+        return None
+
+    if not readable:
+        return None
+
+    line = sys.stdin.readline()
+    if line == "":
+        raise EOFError("EOF auf stdin")
+    return line
+
+
+# -------------------------------
+# Logging
+# -------------------------------
+def log(text: str) -> None:
+    """Loggt Text in Datei (wenn LOGGING_ENABLED)."""
+    if not LOGGING_ENABLED:
+        print(text)
+        return
+
+    ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    try:
+        with open(LOG_FILE, "a", encoding="utf-8") as f:
+            f.write(f"[{ts}] {text}\n")
+    except Exception:
+        pass
+    print(text)
+
+
+# -------------------------------
+# Audio-Wiedergabe (ohne playsound)
+# -------------------------------
+tts_stop = threading.Event()
+tts_thread: Optional[threading.Thread] = None
+_tts_lock = threading.Lock()
+_active_tts_proc: Optional[subprocess.Popen] = None
+
+
+def _set_active_tts_proc(proc: Optional[subprocess.Popen]) -> None:
+    global _active_tts_proc
+    with _tts_lock:
+        _active_tts_proc = proc
+
+
+def _terminate_active_tts_proc() -> None:
+    with _tts_lock:
+        proc = _active_tts_proc
+    stop_proc(proc)
+
+
+def start_audio_process(file_path: str) -> Optional[subprocess.Popen]:
+    """Startet einen nicht-blockierenden Audio-Player-Prozess (mpv, ffplay oder aplay)."""
+    if not file_path or not os.path.exists(file_path):
+        return None
+
+    mpv_path = shutil.which("mpv")
+    if mpv_path:
+        return subprocess.Popen(
+            [mpv_path, "--no-video", "--quiet", file_path],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+
+    ffplay_path = shutil.which("ffplay")
+    if ffplay_path:
+        return subprocess.Popen(
+            [ffplay_path, "-nodisp", "-autoexit", "-loglevel", "quiet", file_path],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+
+    aplay_path = shutil.which("aplay")
+    if aplay_path and file_path.lower().endswith(".wav"):
+        return subprocess.Popen(
+            [aplay_path, "-q", file_path],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+
+    raise RuntimeError(
+        "Kein geeigneter Audio-Player gefunden (mpv oder ffplay installieren; für .wav auch aplay)."
+    )
+
+
+def play_sound_file(
+    file_path: str,
+    stop_event: Optional[threading.Event] = None,
+    track_tts: bool = False,
+) -> bool:
+    """Spielt eine Audio-Datei ab und lässt sich über stop_event oder shutdown_event abbrechen."""
+    proc: Optional[subprocess.Popen] = None
+    try:
+        proc = start_audio_process(file_path)
+        if proc is None:
+            return False
+        if track_tts:
+            _set_active_tts_proc(proc)
+
+        while proc.poll() is None:
+            if shutdown_event.is_set() or (stop_event is not None and stop_event.is_set()):
+                stop_proc(proc)
+                return False
+            time.sleep(0.05)
+
+        return proc.returncode == 0
+    finally:
+        if track_tts:
+            _set_active_tts_proc(None)
+        stop_proc(proc)
+
+
+def speak(text: str) -> None:
     """Wandelt Text in Sprache um und spielt sie ab (kann mit 'stopp' unterbrochen werden)."""
     global tts_thread
-    if not text or not TTS_ENABLED:
+    if not text or not TTS_ENABLED or shutdown_event.is_set():
         return
-    
-    # Warte, bis der vorherige TTS-Thread fertig ist
+
     if tts_thread and tts_thread.is_alive():
-        tts_thread.join(timeout=30)  # Warte max 30 Sekunden
-    
-    def play_audio():
-        """Spielt Audio ab und prüft regelmäßig auf Stop-Event."""
+        tts_thread.join(timeout=30)
+
+    def play_audio() -> None:
+        temp_file = os.path.join(BASE_DIR, "response.mp3")
         try:
             log(f"Spreche: {text}")
-            tts = gTTS(text=text, lang='de')
-            # Temporäre Datei im RAM, wenn möglich, oder als Datei
-            temp_file = os.path.join(BASE_DIR, "response.mp3")
+            tts = gTTS(text=text, lang="de")
             tts.save(temp_file)
-            
-            if not tts_stop.is_set():
-                playsound(temp_file)
-            
-            try:
-                os.remove(temp_file)
-            except:
-                pass
+
+            if not tts_stop.is_set() and not shutdown_event.is_set():
+                play_sound_file(temp_file, stop_event=tts_stop, track_tts=True)
         except Exception as e:
             log(f"Fehler bei der Sprachausgabe: {e}")
-    
-    # Starte TTS in separatem Thread
-    tts_thread = threading.Thread(target=play_audio, daemon=True)  # daemon=True für sauberes Shutdown
+        finally:
+            try:
+                if os.path.exists(temp_file):
+                    os.remove(temp_file)
+            except Exception:
+                pass
+
+    tts_thread = threading.Thread(target=play_audio, daemon=True)
     tts_thread.start()
-    # Warte bis TTS fertig ist
-    tts_thread.join()
+    while tts_thread.is_alive() and not shutdown_event.is_set():
+        tts_thread.join(timeout=0.2)
 
 
-def stop_tts():
-    """Stoppt die aktuelle TTS-Wiedergabe."""
+def stop_tts() -> None:
+    """Stoppt die aktuelle TTS-Wiedergabe sofort."""
     global tts_thread
     tts_stop.set()
+    _terminate_active_tts_proc()
     log("TTS gestoppt")
-    # Warte kurz bis Thread beendet ist
     if tts_thread and tts_thread.is_alive():
         tts_thread.join(timeout=1)
     tts_stop.clear()
 
-# -------------------------------
-# Konfigurationsfenster (GUI)
-# -------------------------------
-def show_config_window():
-    """Öffnet ein GUI-Fenster zur Konfiguration mit Tabs."""
-    config = load_config()
-    
-    # Hauptfenster
-    window = tk.Toplevel()
-    window.title("Sprachassistent - Konfiguration")
-    window.geometry("750x650")
-    window.attributes('-topmost', True)
-    
-    # Styles
-    TITLE_FONT = ("Arial", 14, "bold")
-    LABEL_FONT = ("Arial", 11)
-    BTN_FONT = ("Arial", 10)
-    
-    # Header mit Gradient-ähnlichem Background
-    header_frame = tk.Frame(window, bg="#2c3e50", height=50)
-    header_frame.pack(fill=tk.X, side=tk.TOP)
-    header_label = tk.Label(header_frame, text="⚙️  Konfiguration", font=("Arial", 16, "bold"), bg="#2c3e50", fg="white")
-    header_label.pack(pady=12)
-    
-    # Notebook für Tabs
-    try:
-        from tkinter import ttk
-        notebook = ttk.Notebook(window)
-        notebook.pack(fill=tk.BOTH, expand=True, padx=10, pady=10)
-    except:
-        notebook = None
-    
-    # TAB 1: Allgemeine Einstellungen
-    tab1 = tk.Frame(notebook if notebook else window, bg="#ecf0f1")
-    if notebook:
-        notebook.add(tab1, text="📋 Allgemein")
-    
-    # DEBUG-Modus
-    debug_var = tk.BooleanVar(value=config.get("debug_mode", True))
-    debug_frame = tk.LabelFrame(tab1, text="Debug-Modus", font=TITLE_FONT, bg="#ecf0f1", padx=15, pady=12)
-    debug_frame.pack(fill=tk.X, padx=15, pady=10)
-    debug_check = tk.Checkbutton(
-        debug_frame, 
-        text="DEBUG-Modus aktivieren (Konsoleneingabe statt Sprache)", 
-        variable=debug_var, 
-        font=LABEL_FONT,
-        bg="#ecf0f1",
-        activebackground="#ecf0f1"
-    )
-    debug_check.pack(anchor=tk.W)
-    
-    # TTS Toggle
-    tts_var = tk.BooleanVar(value=config.get("tts_enabled", True))
-    tts_frame = tk.LabelFrame(tab1, text="Text-to-Speech", font=TITLE_FONT, bg="#ecf0f1", padx=15, pady=12)
-    tts_frame.pack(fill=tk.X, padx=15, pady=10)
-    tts_check = tk.Checkbutton(
-        tts_frame, 
-        text="Text-to-Speech aktivieren (Sprachausgabe)", 
-        variable=tts_var, 
-        font=LABEL_FONT,
-        bg="#ecf0f1",
-        activebackground="#ecf0f1"
-    )
-    tts_check.pack(anchor=tk.W)
-    
-    # Logging Toggle
-    logging_var = tk.BooleanVar(value=config.get("logging_enabled", True))
-    logging_frame = tk.LabelFrame(tab1, text="Protokollierung", font=TITLE_FONT, bg="#ecf0f1", padx=15, pady=12)
-    logging_frame.pack(fill=tk.X, padx=15, pady=10)
-    logging_check = tk.Checkbutton(
-        logging_frame, 
-        text="Logging aktivieren (Schreibe Logs in sprachlog.txt)", 
-        variable=logging_var, 
-        font=LABEL_FONT,
-        bg="#ecf0f1",
-        activebackground="#ecf0f1"
-    )
-    logging_check.pack(anchor=tk.W)
-    
-    # TAB 2: Musik-Pfade
-    tab2 = tk.Frame(notebook if notebook else window, bg="#ecf0f1")
-    if notebook:
-        notebook.add(tab2, text="🎵 Musik-Pfade")
-    
-    tk.Label(tab2, text="Verwalte deine Musik-Ordner:", font=TITLE_FONT, bg="#ecf0f1").pack(anchor=tk.W, padx=15, pady=(15, 5))
-    
-    listbox_frame = tk.Frame(tab2, bg="white")
-    listbox_frame.pack(fill=tk.BOTH, expand=True, padx=15, pady=10)
-    
-    scrollbar = tk.Scrollbar(listbox_frame)
-    scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
-    
-    paths_listbox = tk.Listbox(listbox_frame, font=("Courier", 10), yscrollcommand=scrollbar.set, bg="white", selectmode=tk.SINGLE)
-    paths_listbox.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
-    scrollbar.config(command=paths_listbox.yview)
-    
-    music_paths = config.get("music_paths", [DEFAULT_MUSIC_PATH])
-    for i, path in enumerate(music_paths):
-        if path == DEFAULT_MUSIC_PATH:
-            paths_listbox.insert(tk.END, f"📁 {path} (Standard)")
-        else:
-            paths_listbox.insert(tk.END, f"📁 {path}")
-    
-    button_frame = tk.Frame(tab2, bg="#ecf0f1")
-    button_frame.pack(fill=tk.X, padx=15, pady=10)
-    
-    def add_path():
-        """Fügt einen neuen Musik-Pfad hinzu."""
-        folder = filedialog.askdirectory(title="Musikordner auswählen")
-        if folder and folder not in music_paths and folder != DEFAULT_MUSIC_PATH:
-            music_paths.append(folder)
-            paths_listbox.insert(tk.END, f"📁 {folder}")
-            log(f"Pfad hinzugefügt: {folder}")
-    
-    def remove_path():
-        """Entfernt den ausgewählten Pfad."""
-        selection = paths_listbox.curselection()
-        if selection:
-            idx = selection[0]
-            path = music_paths[idx]
-            
-            if path == DEFAULT_MUSIC_PATH:
-                messagebox.showwarning("Warnung", "❌ Der Standard-Pfad kann nicht gelöscht werden!")
-                return
-            
-            music_paths.pop(idx)
-            paths_listbox.delete(idx)
-            log(f"Pfad entfernt: {path}")
-    
-    add_btn = tk.Button(button_frame, text="➕ Pfad hinzufügen", command=add_path, font=BTN_FONT, bg="#27ae60", fg="white", padx=10)
-    add_btn.pack(side=tk.LEFT, padx=5)
-    
-    remove_btn = tk.Button(button_frame, text="➖ Pfad löschen", command=remove_path, font=BTN_FONT, bg="#e74c3c", fg="white", padx=10)
-    remove_btn.pack(side=tk.LEFT, padx=5)
-    
-    # TAB 3: Custom-Befehle
-    tab3 = tk.Frame(notebook if notebook else window, bg="#ecf0f1")
-    if notebook:
-        notebook.add(tab3, text="⚡ Custom-Befehle")
-    
-    tk.Label(tab3, text="Erstelle eigene Sprachbefehle:", font=TITLE_FONT, bg="#ecf0f1").pack(anchor=tk.W, padx=15, pady=(15, 5))
-    
-    # Listbox für Custom-Befehle
-    cmd_frame = tk.Frame(tab3, bg="white")
-    cmd_frame.pack(fill=tk.BOTH, expand=True, padx=15, pady=10)
-    
-    cmd_scrollbar = tk.Scrollbar(cmd_frame)
-    cmd_scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
-    
-    custom_commands = config.get("custom_commands", {})
-    cmd_listbox = tk.Listbox(cmd_frame, font=("Courier", 9), yscrollcommand=cmd_scrollbar.set, bg="white")
-    cmd_listbox.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
-    cmd_scrollbar.config(command=cmd_listbox.yview)
-    
-    def update_cmd_listbox():
-        """Aktualisiert die Listbox mit allen Custom-Befehlen."""
-        cmd_listbox.delete(0, tk.END)
-        for trigger, command in custom_commands.items():
-            cmd_listbox.insert(tk.END, f"🎯 '{trigger}' → {command}")
-    
-    update_cmd_listbox()
-    
-    # Buttons für Custom-Befehle
-    cmd_button_frame = tk.Frame(tab3, bg="#ecf0f1")
-    cmd_button_frame.pack(fill=tk.X, padx=15, pady=10)
-    
-    def add_custom_command():
-        """Fügt einen neuen Custom-Befehl hinzu."""
-        dialog = tk.Toplevel(window)
-        dialog.title("Neuer Custom-Befehl")
-        dialog.geometry("400x200")
-        dialog.attributes('-topmost', True)
-        
-        tk.Label(dialog, text="Befehlswort (z.B. 'firefox'):", font=LABEL_FONT).pack(anchor=tk.W, padx=15, pady=(15, 5))
-        trigger_entry = tk.Entry(dialog, font=("Courier", 11), width=40)
-        trigger_entry.pack(padx=15, pady=5)
-        
-        tk.Label(dialog, text="Shell-Befehl (z.B. 'firefox &'):", font=LABEL_FONT).pack(anchor=tk.W, padx=15, pady=(15, 5))
-        command_entry = tk.Entry(dialog, font=("Courier", 11), width=40)
-        command_entry.pack(padx=15, pady=5)
-        
-        def save_command():
-            trigger = trigger_entry.get().strip().lower()
-            command = command_entry.get().strip()
-            
-            if not trigger or not command:
-                messagebox.showwarning("Fehler", "Bitte alle Felder ausfüllen!")
-                return
-            
-            if trigger in custom_commands:
-                messagebox.showwarning("Fehler", f"Befehl '{trigger}' existiert bereits!")
-                return
-            
-            custom_commands[trigger] = command
-            update_cmd_listbox()
-            log(f"Custom-Befehl hinzugefügt: '{trigger}' → {command}")
-            dialog.destroy()
-        
-        tk.Button(dialog, text="✓ Speichern", command=save_command, font=BTN_FONT, bg="#27ae60", fg="white", width=20).pack(pady=15)
-    
-    def remove_custom_command():
-        """Entfernt einen Custom-Befehl."""
-        selection = cmd_listbox.curselection()
-        if selection:
-            idx = selection[0]
-            trigger = list(custom_commands.keys())[idx]
-            del custom_commands[trigger]
-            update_cmd_listbox()
-            log(f"Custom-Befehl gelöscht: {trigger}")
-    
-    add_cmd_btn = tk.Button(cmd_button_frame, text="➕ Befehl hinzufügen", command=add_custom_command, font=BTN_FONT, bg="#3498db", fg="white", padx=10)
-    add_cmd_btn.pack(side=tk.LEFT, padx=5)
-    
-    remove_cmd_btn = tk.Button(cmd_button_frame, text="➖ Befehl löschen", command=remove_custom_command, font=BTN_FONT, bg="#e74c3c", fg="white", padx=10)
-    remove_cmd_btn.pack(side=tk.LEFT, padx=5)
-    
-    # Footer mit Speichern-Button
-    footer_frame = tk.Frame(window, bg="#34495e")
-    footer_frame.pack(fill=tk.X, side=tk.BOTTOM)
-    
-    def save_settings():
-        """Speichert alle Einstellungen und aktualisiert globale Variablen."""
-        global DEBUG, TTS_ENABLED, LOGGING_ENABLED
-        new_config = {
-            "debug_mode": debug_var.get(),
-            "tts_enabled": tts_var.get(),
-            "logging_enabled": logging_var.get(),
-            "music_paths": music_paths,
-            "custom_commands": custom_commands
-        }
-        result = save_config(new_config)
-        if result:
-            DEBUG = new_config["debug_mode"]
-            TTS_ENABLED = new_config["tts_enabled"]
-            LOGGING_ENABLED = new_config["logging_enabled"]
-            messagebox.showinfo("✓ Erfolg", "Einstellungen gespeichert und aktiviert!")
-            window.destroy()
-        else:
-            messagebox.showerror("✗ Fehler", "Fehler beim Speichern der Einstellungen!")
-    
-    save_btn = tk.Button(
-        footer_frame, 
-        text="💾 Speichern", 
-        command=save_settings, 
-        font=("Arial", 12, "bold"), 
-        bg="#27ae60", 
-        fg="white",
-        padx=20,
-        pady=10
-    )
-    save_btn.pack(pady=10)
 
+# -------------------------------
+# Lokale LLM-Funktion (via OllamaModule)
+# -------------------------------
+def ask_ollama(question: str) -> str:
+    """Sendet eine Frage an das lokale Ollama-Modell (Standard: deepseek-coder:latest)."""
+    if not question or not question.strip():
+        return ""
 
-def show_initial_setup_window():
-    """Öffnet das Setup-Fenster beim ersten Start (ohne DEBUG-Option)."""
-    config = load_config()
-    
-    # Hauptfenster
+    model_name = getattr(ollama_bot, "model", DEFAULT_OLLAMA_MODEL)
+    host_name = getattr(ollama_bot, "host", DEFAULT_OLLAMA_HOST)
+
     try:
-        window = tk.Toplevel()
-        window.title("Sprachassistent - Erster Setup")
-        window.geometry("750x550")
-        window.attributes('-topmost', True)
+        log(f"Frage an lokales Ollama ({model_name} @ {host_name}): {question}")
+        answer = ollama_bot.ask(question.strip())
+        if not answer:
+            log("Leere Antwort von Ollama erhalten.")
+            return "Ich konnte leider keine verwertbare Antwort von Ollama erhalten."
+        log(f"Antwort von Ollama: {answer}")
+        return answer
     except Exception as e:
-        print(f"Fehler beim Erstellen des Setup-Fensters: {e}")
-        # Fallback: Erstelle Standard-Config
-        default_config = {
-            "debug_mode": False,
-            "tts_enabled": True,
-            "logging_enabled": True,
-            "music_paths": [DEFAULT_MUSIC_PATH],
-            "custom_commands": {}
-        }
-        save_config(default_config)
-        return
-    
-    # Styles
-    TITLE_FONT = ("Arial", 14, "bold")
-    LABEL_FONT = ("Arial", 11)
-    BTN_FONT = ("Arial", 10)
-    
-    # Header
-    header_frame = tk.Frame(window, bg="#2c3e50", height=50)
-    header_frame.pack(fill=tk.X, side=tk.TOP)
-    header_label = tk.Label(header_frame, text="🚀 Willkommen! Erster Setup", font=("Arial", 16, "bold"), bg="#2c3e50", fg="white")
-    header_label.pack(pady=12)
-    
-    # Info-Text
-    info_text = tk.Label(
-        window, 
-        text="Konfiguriere die Grundeinstellungen für deinen Sprachassistenten.",
-        font=("Arial", 11),
-        fg="#34495e"
-    )
-    info_text.pack(pady=15)
-    
-    # Notebook für Tabs (ohne DEBUG)
-    try:
-        from tkinter import ttk
-        notebook = ttk.Notebook(window)
-        notebook.pack(fill=tk.BOTH, expand=True, padx=10, pady=10)
-    except:
-        notebook = None
-    
-    # TAB 1: TTS & Logging
-    tab1 = tk.Frame(notebook if notebook else window, bg="#ecf0f1")
-    if notebook:
-        notebook.add(tab1, text="⚙️ Einstellungen")
-    
-    # TTS Toggle
-    tts_var = tk.BooleanVar(value=config.get("tts_enabled", True))
-    tts_frame = tk.LabelFrame(tab1, text="Text-to-Speech", font=TITLE_FONT, bg="#ecf0f1", padx=15, pady=12)
-    tts_frame.pack(fill=tk.X, padx=15, pady=10)
-    tts_check = tk.Checkbutton(
-        tts_frame, 
-        text="Text-to-Speech aktivieren (Sprachausgabe)", 
-        variable=tts_var, 
-        font=LABEL_FONT,
-        bg="#ecf0f1",
-        activebackground="#ecf0f1"
-    )
-    tts_check.pack(anchor=tk.W)
-    
-    # Logging Toggle
-    logging_var = tk.BooleanVar(value=config.get("logging_enabled", True))
-    logging_frame = tk.LabelFrame(tab1, text="Protokollierung", font=TITLE_FONT, bg="#ecf0f1", padx=15, pady=12)
-    logging_frame.pack(fill=tk.X, padx=15, pady=10)
-    logging_check = tk.Checkbutton(
-        logging_frame, 
-        text="Logging aktivieren (Schreibe Logs in sprachlog.txt)", 
-        variable=logging_var, 
-        font=LABEL_FONT,
-        bg="#ecf0f1",
-        activebackground="#ecf0f1"
-    )
-    logging_check.pack(anchor=tk.W)
-    
-    # TAB 2: Musik-Pfade
-    tab2 = tk.Frame(notebook if notebook else window, bg="#ecf0f1")
-    if notebook:
-        notebook.add(tab2, text="🎵 Musik-Pfade")
-    
-    tk.Label(tab2, text="Verwalte deine Musik-Ordner:", font=TITLE_FONT, bg="#ecf0f1").pack(anchor=tk.W, padx=15, pady=(15, 5))
-    
-    listbox_frame = tk.Frame(tab2, bg="white")
-    listbox_frame.pack(fill=tk.BOTH, expand=True, padx=15, pady=10)
-    
-    scrollbar = tk.Scrollbar(listbox_frame)
-    scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
-    
-    paths_listbox = tk.Listbox(listbox_frame, font=("Courier", 10), yscrollcommand=scrollbar.set, bg="white", selectmode=tk.SINGLE)
-    paths_listbox.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
-    scrollbar.config(command=paths_listbox.yview)
-    
-    music_paths = config.get("music_paths", [DEFAULT_MUSIC_PATH])
-    for i, path in enumerate(music_paths):
-        if path == DEFAULT_MUSIC_PATH:
-            paths_listbox.insert(tk.END, f"📁 {path} (Standard)")
-        else:
-            paths_listbox.insert(tk.END, f"📁 {path}")
-    
-    button_frame = tk.Frame(tab2, bg="#ecf0f1")
-    button_frame.pack(fill=tk.X, padx=15, pady=10)
-    
-    def add_path():
-        """Fügt einen neuen Musik-Pfad hinzu."""
-        folder = filedialog.askdirectory(title="Musikordner auswählen")
-        if folder and folder not in music_paths and folder != DEFAULT_MUSIC_PATH:
-            music_paths.append(folder)
-            paths_listbox.insert(tk.END, f"📁 {folder}")
-            log(f"Pfad hinzugefügt: {folder}")
-    
-    def remove_path():
-        """Entfernt den ausgewählten Pfad."""
-        selection = paths_listbox.curselection()
-        if selection:
-            idx = selection[0]
-            path = music_paths[idx]
-            
-            if path == DEFAULT_MUSIC_PATH:
-                messagebox.showwarning("Warnung", "❌ Der Standard-Pfad kann nicht gelöscht werden!")
-                return
-            
-            music_paths.pop(idx)
-            paths_listbox.delete(idx)
-            log(f"Pfad entfernt: {path}")
-    
-    add_btn = tk.Button(button_frame, text="➕ Pfad hinzufügen", command=add_path, font=BTN_FONT, bg="#27ae60", fg="white", padx=10)
-    add_btn.pack(side=tk.LEFT, padx=5)
-    
-    remove_btn = tk.Button(button_frame, text="➖ Pfad löschen", command=remove_path, font=BTN_FONT, bg="#e74c3c", fg="white", padx=10)
-    remove_btn.pack(side=tk.LEFT, padx=5)
-    
-    # TAB 3: Custom-Befehle
-    tab3 = tk.Frame(notebook if notebook else window, bg="#ecf0f1")
-    if notebook:
-        notebook.add(tab3, text="⚡ Custom-Befehle")
-    
-    tk.Label(tab3, text="Erstelle eigene Sprachbefehle:", font=TITLE_FONT, bg="#ecf0f1").pack(anchor=tk.W, padx=15, pady=(15, 5))
-    
-    # Listbox für Custom-Befehle
-    cmd_frame = tk.Frame(tab3, bg="white")
-    cmd_frame.pack(fill=tk.BOTH, expand=True, padx=15, pady=10)
-    
-    cmd_scrollbar = tk.Scrollbar(cmd_frame)
-    cmd_scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
-    
-    custom_commands = config.get("custom_commands", {})
-    cmd_listbox = tk.Listbox(cmd_frame, font=("Courier", 9), yscrollcommand=cmd_scrollbar.set, bg="white")
-    cmd_listbox.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
-    cmd_scrollbar.config(command=cmd_listbox.yview)
-    
-    def update_cmd_listbox():
-        """Aktualisiert die Listbox mit allen Custom-Befehlen."""
-        cmd_listbox.delete(0, tk.END)
-        for trigger, command in custom_commands.items():
-            cmd_listbox.insert(tk.END, f"🎯 '{trigger}' → {command}")
-    
-    update_cmd_listbox()
-    
-    # Buttons für Custom-Befehle
-    cmd_button_frame = tk.Frame(tab3, bg="#ecf0f1")
-    cmd_button_frame.pack(fill=tk.X, padx=15, pady=10)
-    
-    def add_custom_command():
-        """Fügt einen neuen Custom-Befehl hinzu."""
-        dialog = tk.Toplevel(window)
-        dialog.title("Neuer Custom-Befehl")
-        dialog.geometry("400x200")
-        dialog.attributes('-topmost', True)
-        
-        tk.Label(dialog, text="Befehlswort (z.B. 'firefox'):", font=LABEL_FONT).pack(anchor=tk.W, padx=15, pady=(15, 5))
-        trigger_entry = tk.Entry(dialog, font=("Courier", 11), width=40)
-        trigger_entry.pack(padx=15, pady=5)
-        
-        tk.Label(dialog, text="Shell-Befehl (z.B. 'firefox &'):", font=LABEL_FONT).pack(anchor=tk.W, padx=15, pady=(15, 5))
-        command_entry = tk.Entry(dialog, font=("Courier", 11), width=40)
-        command_entry.pack(padx=15, pady=5)
-        
-        def save_command():
-            trigger = trigger_entry.get().strip().lower()
-            command = command_entry.get().strip()
-            
-            if not trigger or not command:
-                messagebox.showwarning("Fehler", "Bitte alle Felder ausfüllen!")
-                return
-            
-            if trigger in custom_commands:
-                messagebox.showwarning("Fehler", f"Befehl '{trigger}' existiert bereits!")
-                return
-            
-            custom_commands[trigger] = command
-            update_cmd_listbox()
-            log(f"Custom-Befehl hinzugefügt: '{trigger}' → {command}")
-            dialog.destroy()
-        
-        tk.Button(dialog, text="✓ Speichern", command=save_command, font=BTN_FONT, bg="#27ae60", fg="white", width=20).pack(pady=15)
-    
-    def remove_custom_command():
-        """Entfernt einen Custom-Befehl."""
-        selection = cmd_listbox.curselection()
-        if selection:
-            idx = selection[0]
-            trigger = list(custom_commands.keys())[idx]
-            del custom_commands[trigger]
-            update_cmd_listbox()
-            log(f"Custom-Befehl gelöscht: {trigger}")
-    
-    add_cmd_btn = tk.Button(cmd_button_frame, text="➕ Befehl hinzufügen", command=add_custom_command, font=BTN_FONT, bg="#3498db", fg="white", padx=10)
-    add_cmd_btn.pack(side=tk.LEFT, padx=5)
-    
-    remove_cmd_btn = tk.Button(cmd_button_frame, text="➖ Befehl löschen", command=remove_custom_command, font=BTN_FONT, bg="#e74c3c", fg="white", padx=10)
-    remove_cmd_btn.pack(side=tk.LEFT, padx=5)
-    
-    # Footer mit Speichern-Button
-    footer_frame = tk.Frame(window, bg="#34495e")
-    footer_frame.pack(fill=tk.X, side=tk.BOTTOM)
-    
-    def save_settings():
-        """Speichert alle Einstellungen."""
-        global TTS_ENABLED, LOGGING_ENABLED
-        new_config = {
-            "debug_mode": False,  # Beim Setup immer False (Sprach-Modus für normale Nutzer)
-            "tts_enabled": tts_var.get(),
-            "logging_enabled": logging_var.get(),
-            "music_paths": music_paths,
-            "custom_commands": {}
-        }
-        result = save_config(new_config)
-        if result:
-            TTS_ENABLED = new_config["tts_enabled"]
-            LOGGING_ENABLED = new_config["logging_enabled"]
-            messagebox.showinfo("✓ Erfolg", "Setup abgeschlossen! Einstellungen gespeichert.")
-            window.destroy()
-        else:
-            messagebox.showerror("✗ Fehler", "Fehler beim Speichern der Einstellungen!")
-    
-    save_btn = tk.Button(
-        footer_frame, 
-        text="💾 Setup abschließen", 
-        command=save_settings, 
-        font=("Arial", 12, "bold"), 
-        bg="#27ae60", 
-        fg="white",
-        padx=20,
-        pady=10
-    )
-    save_btn.pack(pady=10)
+        log(f"Fehler bei der Kommunikation mit Ollama ({model_name} @ {host_name}): {e}")
+        return (
+            f"Entschuldigung, das lokale Modell '{model_name}' auf '{host_name}' "
+            f"ist nicht erreichbar oder hat einen Fehler gemeldet."
+        )
 
-
-# -------------------------------
-# Gemini-Funktion
-# -------------------------------
-def ask_gemini(question):
-    """Sendet eine Frage an die Gemini-API und gibt eine KURZE Antwort zurück."""
-    if not GEMINI_API_KEY:
-        error_message = "Gemini API-Schlüssel ist nicht konfiguriert."
-        log(error_message)
-        return error_message
-    
-    MAX_RETRIES = 5
-    INITIAL_RETRY_DELAY = 1  # seconds
-
-    for retry_attempt in range(MAX_RETRIES):
-        try:
-            log(f"Frage an Gemini (Versuch {retry_attempt + 1}/{MAX_RETRIES}): {question}")
-            model = genai.GenerativeModel(model_name="models/gemini-pro-latest")
-            
-            # Sicherheits- und Generierungseinstellungen
-            safety_settings = [
-                {"category": "HARM_CATEGORY_HARASSMENT", "threshold": "BLOCK_NONE"},
-                {"category": "HARM_CATEGORY_HATE_SPEECH", "threshold": "BLOCK_NONE"},
-                {"category": "HARM_CATEGORY_SEXUALLY_EXPLICIT", "threshold": "BLOCK_NONE"},
-                {"category": "HARM_CATEGORY_DANGEROUS_CONTENT", "threshold": "BLOCK_NONE"},
-            ]
-            # KURZE Antworten erzwingen: max_output_tokens auf 256 reduziert
-            # temperature auf 0.5 für konsistentere, fokussierte Antworten
-            generation_config = genai.types.GenerationConfig(
-                max_output_tokens=256,
-                temperature=0.5,
-            )
-            
-            # System-Prompt für kurze Antworten
-            prompt = f"""Du bist ein hilfreicher Assistent, der SEHR KURZE und PRÄGNANTE Antworten gibt.
-Antworte MAXIMAL in 2-3 Sätzen. Sei direkt und präzise.
-Wenn möglich, nutze Stichwörter statt langer Erklärungen.
-
-Frage: {question}"""
-
-            # Anfrage an die API
-            response = model.generate_content(
-                prompt,
-                generation_config=generation_config,
-                safety_settings=safety_settings
-            )
-            
-            # Extrahieren und zurückgeben des Textes
-            try:
-                if response and response.text:
-                    answer = response.text.strip()
-                    log(f"Antwort von Gemini: {answer}")
-                    return answer
-                else:
-                     raise ValueError("Leere Antwort erhalten")
-            except ValueError:
-                log("Antwort von Gemini blockiert oder leer.")
-                if response and hasattr(response, 'prompt_feedback') and response.prompt_feedback:
-                    log(f"Grund für Blockierung (Prompt): {response.prompt_feedback}")
-                if response and response.candidates and response.candidates[0].finish_reason.name != "STOP":
-                    log(f"Grund für Blockierung (Kandidat): {response.candidates[0].finish_reason.name}")
-                    if response.candidates[0].finish_reason.name == "SAFETY":
-                        return "Meine Antwort wurde aus Sicherheitsgründen blockiert."
-                return "Ich konnte leider keine verwertbare Antwort von Gemini erhalten."
-
-        except Exception as e:
-            # Check for rate limit error (status code 429) or related exceptions
-            error_str = str(e)
-            if "429" in error_str or "Quota exceeded" in error_str:
-                if retry_attempt < MAX_RETRIES - 1:
-                    delay = INITIAL_RETRY_DELAY * (2 ** retry_attempt)
-                    log(f"Gemini API Rate Limit erreicht. Versuche es in {delay:.1f} Sekunden erneut...")
-                    time.sleep(delay)
-                else:
-                    log(f"Fehler bei der Kommunikation mit der Gemini API nach {MAX_RETRIES} Versuchen: {e}")
-                    return f"Entschuldigung, die Gemini-API hat das Kontingent überschritten. Bitte versuchen Sie es später erneut oder überprüfen Sie Ihr Gemini API-Kontingent. Fehlerdetails: {e}"
-            else:
-                log(f"Fehler bei der Kommunikation mit der Gemini API: {e}")
-                return f"Entschuldigung, es gab einen Fehler mit der Gemini-API: {e}"
 
 # -------------------------------
 # GUI-Queue für Thread-sichere Kommunikation
 # -------------------------------
-gui_queue = queue.Queue()
-gui_response_queue = queue.Queue()
+gui_queue: "queue.Queue[Any]" = queue.Queue()
+gui_response_queue: "queue.Queue[Any]" = queue.Queue()
 
-# -------------------------------
-# Basis-Pfad
-# -------------------------------
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-log_file = os.path.join(BASE_DIR, "sprachlog.txt")
-MUSIC_DIR = os.path.join(BASE_DIR, "musik")
-PODCAST_DIR = os.path.expanduser("~/Musik/nerdpodcast.de")
+current_music_proc: Optional[subprocess.Popen] = None
+current_playback_type: Optional[str] = None  # 'music' oder 'podcast'
 
-# Globaler Prozess für aktuelle Musikwiedergabe (falls per mpv/ffplay gestartet)
-current_music_proc = None
-current_playback_type = None  # 'music' or 'podcast'
-
-# Globale Variablen für Modell (werden im Thread initialisiert)
 model_en = None
 rec_en = None
-
-# Globale Variable für Gemini-Chat-Modus
-gemini_mode_active = False
+llm_mode_active = False
 
 # -------------------------------
-# Befehle
+# Standard-Programme (nur Basis-Apps)
 # -------------------------------
 befehle = {
-    "spotify": "env LD_PRELOAD=/usr/local/lib/spotify-adblock.so spotify %U",
-    "steam": "steam",
     "brave": "brave-browser",
     "terminal": "gnome-terminal",
     "nautilus": "nautilus",
     "discord": "discord",
-    "proton": "protontricks --gui",
-    "stardew valley": "steam steam://rungameid/413150",
-    "factorio": "steam steam://rungameid/427520",
-    "cemu": "/home/papalooi44/Downloads/Cemu_2.6/Cemu",
 }
 
+
 # -------------------------------
-# Modell laden
+# Vosk-Modell & Grammatik laden
 # -------------------------------
-def load_model(model_name):
+def load_model(model_name: str):
     """Lädt ein Vosk-Modell sicher."""
     model_path = os.path.join(BASE_DIR, "models", model_name)
-    
+
     if not os.path.isdir(model_path):
         raise Exception(f"Modelordner nicht gefunden: {model_path}")
-    
-    # Prüfe, ob der Ordnerinhalt in einem Unterordner liegt und verschiebe ihn
+
     contents = os.listdir(model_path)
     if len(contents) == 1 and os.path.isdir(os.path.join(model_path, contents[0])):
         inner = os.path.join(model_path, contents[0])
         for f in os.listdir(inner):
             os.rename(os.path.join(inner, f), os.path.join(model_path, f))
         os.rmdir(inner)
-    
-    # Überprüche, ob essenzielle Dateien vorhanden sind
+
     required_files = ["graph/HCLG.fst", "graph/words.txt", "ivector/final.ie"]
-    missing_files = []
-    for req_file in required_files:
-        if not os.path.exists(os.path.join(model_path, req_file)):
-            missing_files.append(req_file)
-    
+    missing_files = [
+        rf for rf in required_files if not os.path.exists(os.path.join(model_path, rf))
+    ]
+
     if missing_files:
         print(f"FEHLER: Essenzielle Modelldateien fehlen: {missing_files}")
-        print(f"Bitte laden Sie das vollständige Vosk-Modell herunter.")
+        print("Bitte laden Sie das vollständige Vosk-Modell herunter.")
         raise Exception(f"Unvollständiges Modell: {missing_files}")
-    
+
     if not os.listdir(model_path):
         raise Exception(f"Modelordner ist leer: {model_path}")
-    
-    # Erstelle Vosk-Modell mit Fehlerbehandlung
+
     print(f"Lade Vosk-Modell aus: {model_path}")
     try:
-        model = vosk.Model(model_path) 
-        print(f"Vosk-Modell erfolgreich geladen")
+        model = vosk.Model(model_path)
+        print("Vosk-Modell erfolgreich geladen")
         return model
     except Exception as e:
         print(f"Kritischer Fehler beim Laden des Vosk-Modells: {e}")
-        print(f"Dies könnte ein Speicherproblem oder beschädigtes Modell sein.")
+        print("Dies könnte ein Speicherproblem oder beschädigtes Modell sein.")
         raise
 
-# -------------------------------
-# Logging
-# -------------------------------
-def log(text):
-    """Loggt Text in Datei (wenn LOGGING_ENABLED)."""
-    if not LOGGING_ENABLED:
-        print(text)
-        return
-    
-    ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    try:
-        with open(log_file, "a") as f:
-            f.write(f"[{ts}] {text}\n")
-    except Exception:
-        pass  # Fehler beim Schreiben ignorieren
-    print(text)
+
+def build_wakeword_grammar() -> str:
+    """Erstellt eine JSON-Grammatik aus konfigurierten Wakewords plus Stopp-Begriffen."""
+    phrases: List[str] = list(get_configured_wakewords())
+    for extra in ["stopp", "stop"]:
+        if extra not in phrases:
+            phrases.append(extra)
+    phrases.append("[unk]")
+    return json.dumps(phrases, ensure_ascii=False)
+
+
+def build_command_grammar() -> str:
+    """Erstellt eine JSON-Grammatik aus bekannten Befehlen und Custom-Triggern."""
+    cfg = load_config()
+    phrases: List[str] = [
+        "stopp",
+        "stop",
+        "ende",
+        "next",
+        "nächsten",
+        "nächster",
+        "podcast",
+        "musik",
+        "musik spielen",
+        "musik abspielen",
+        "play music",
+        "music",
+        "play song",
+        "rezept",
+        "rezepte",
+        "zufälliges rezept",
+        "rezepte vorlesen",
+        "ki",
+        "ollama",
+        "ki ende",
+        "ollama ende",
+    ]
+    phrases.extend(befehle.keys())
+    custom_cmds = cfg.get("custom_commands") or {}
+    if isinstance(custom_cmds, dict):
+        phrases.extend(str(k).lower().strip() for k in custom_cmds.keys() if str(k).strip())
+
+    deduped: List[str] = []
+    for p in phrases:
+        cleaned = " ".join(p.lower().split())
+        if cleaned and cleaned not in deduped:
+            deduped.append(cleaned)
+    deduped.append("[unk]")
+    return json.dumps(deduped, ensure_ascii=False)
+
 
 # -------------------------------
 # Programm starten
 # -------------------------------
-def start_program(cmd):
+def start_program(cmd: str) -> bool:
     """Startet ein Programm sicher mit Shell-Command."""
     if not cmd or not isinstance(cmd, str):
         log(f"Ungültiger Befehl: {cmd}")
         return False
-    
+
     try:
-        # Nutze shell=False wenn möglich, aber mit shell=True für komplexe Commands
-        # Setze einen stdout/stderr Redirect um Crashes zu vermeiden
         subprocess.Popen(
-            cmd, 
-            shell=True, 
+            cmd,
+            shell=True,
             env=os.environ,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
-            preexec_fn=None if sys.platform == "win32" else os.setsid
+            preexec_fn=None if sys.platform == "win32" else os.setsid,
         )
         log(f"Programm gestartet: {cmd}")
         return True
@@ -910,321 +733,1091 @@ def start_program(cmd):
         log(f"Fehler beim Starten von '{cmd}': {e}")
         return False
 
-# -------------------------------
-# Musik-Funktionen
-# -------------------------------
-def play_random_music():
-    """Wählt eine zufällige Audiodatei aus `MUSIC_DIR` und spielt sie ab."""
-    global current_playback_type
-    current_playback_type = 'music'
-    return play_random_media(MUSIC_DIR, "Musik")
 
-def play_random_podcast():
+# -------------------------------
+# Musik- & Podcast-Funktionen
+# -------------------------------
+def get_configured_music_paths() -> List[str]:
+    """Liest die Musikpfade aus config.json mit sinnvollem Fallback."""
+    config = load_config()
+    raw_paths = config.get("music_paths") or [DEFAULT_MUSIC_PATH]
+    paths: List[str] = []
+
+    for p in raw_paths:
+        if not isinstance(p, str) or not p.strip():
+            continue
+        expanded = os.path.expanduser(p.strip())
+        if expanded not in paths:
+            paths.append(expanded)
+
+    if not paths:
+        paths.append(DEFAULT_MUSIC_PATH)
+
+    if DEFAULT_MUSIC_PATH in paths and not os.path.isdir(DEFAULT_MUSIC_PATH):
+        if os.path.isdir(FALLBACK_MUSIC_PATH) and FALLBACK_MUSIC_PATH not in paths:
+            paths.append(FALLBACK_MUSIC_PATH)
+
+    return paths
+
+
+def play_random_music() -> bool:
+    """Wählt eine zufällige Audiodatei aus den konfigurierten Musikpfaden und spielt sie ab."""
+    global current_playback_type
+    current_playback_type = "music"
+    music_dirs = get_configured_music_paths()
+    return play_random_media_from_dirs(music_dirs, "Musik")
+
+
+def play_random_podcast() -> bool:
     """Wählt eine zufällige Audiodatei aus `PODCAST_DIR` und spielt sie ab."""
     global current_playback_type
-    current_playback_type = 'podcast'
-    return play_random_media(PODCAST_DIR, "Podcast")
+    current_playback_type = "podcast"
+    return play_random_media_from_dirs([PODCAST_DIR], "Podcast")
 
-def play_random_media(directory, media_type):
-    """Wählt eine zufällige Audiodatei aus einem Verzeichnis und spielt sie ab."""
-    if not os.path.isdir(directory):
-        log(f"{media_type}-Ordner nicht gefunden: {directory}")
+
+def play_random_media_from_dirs(directories: List[str], media_type: str) -> bool:
+    """Sammelt Audio-Dateien aus allen existierenden Verzeichnissen und spielt eine zufällig ab."""
+    global current_music_proc
+
+    existing_dirs = [d for d in directories if d and os.path.isdir(d)]
+    if not existing_dirs:
+        log(f"{media_type}-Ordner nicht gefunden: {', '.join(directories)}")
         return False
 
-    # Rekursiv alle unterstützten Audio-Dateien sammeln
-    files = []
-    for root, dirs, filenames in os.walk(directory):
-        for fn in filenames:
-            if fn.lower().endswith(('.mp3', '.wav', '.ogg', '.flac')):
-                files.append(os.path.join(root, fn))
+    files: List[str] = []
+    for directory in existing_dirs:
+        for root_dir, _, filenames in os.walk(directory):
+            for fn in filenames:
+                if fn.lower().endswith((".mp3", ".wav", ".ogg", ".flac", ".m4a")):
+                    files.append(os.path.join(root_dir, fn))
 
     if not files:
-        log(f"Keine Audio-Dateien im Ordner (inkl. Unterordner): {directory}")
+        log(f"Keine Audio-Dateien gefunden in: {', '.join(existing_dirs)}")
         return False
 
     pick = random.choice(files)
     log(f"Spiele {media_type}: {pick}")
 
-    # Versuche, einen externen Player zu verwenden, damit wir stoppen können
-    mpv_path = shutil.which("mpv")
-    ffplay_path = shutil.which("ffplay")
-
-    global current_music_proc
-    # Wenn mpv verfügbar ist, starte non-blocking
-    if mpv_path:
-        try:
-            current_music_proc = subprocess.Popen(
-                [mpv_path, "--no-video", "--quiet", pick],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL
-            )
-            return True
-        except Exception as e:
-            log(f"Fehler beim Starten von mpv: {e}")
-
-    # Ansonsten ffplay nutzen (aus ffmpeg). ffplay braucht -nodisp -autoexit
-    if ffplay_path:
-        try:
-            current_music_proc = subprocess.Popen(
-                [ffplay_path, "-nodisp", "-autoexit", "-loglevel", "quiet", pick],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL
-            )
-            return True
-        except Exception as e:
-            log(f"Fehler beim Starten von ffplay: {e}")
-
-    # Fallback: playsound (blocking) — Stoppen wird dann nicht möglich sein
     try:
-        playsound(pick)
-        return True
+        proc = start_audio_process(pick)
+        if proc is not None:
+            current_music_proc = proc
+            return True
     except Exception as e:
-        log(f"Fehler beim Abspielen von {media_type} (playsound fallback): {e}")
-        return False
+        log(f"Fehler beim Starten der Wiedergabe für {media_type}: {e}")
+
+    return False
 
 
-def stop_media():
+def stop_media() -> bool:
     """Stoppt aktuell laufende Wiedergabe (Musik/Podcast)."""
     global current_music_proc, current_playback_type
     if current_music_proc is None:
         log("Keine aktive Wiedergabe zu stoppen")
         return False
     try:
-        current_music_proc.terminate()
-        try:
-            current_music_proc.wait(timeout=3)
-        except Exception:
-            current_music_proc.kill()
+        stop_proc(current_music_proc)
         current_music_proc = None
-        current_playback_type = None  # Reset playback type
+        current_playback_type = None
         log("Wiedergabe gestoppt")
         return True
     except Exception as e:
         log(f"Fehler beim Stoppen der Wiedergabe: {e}")
         return False
 
+
 # -------------------------------
-# Alte GUI-Funktion (für manuelle Tests)
+# Wiederverwendbares Wakeword-Widget
 # -------------------------------
-def show_rezepte_gui():
-    """Zeigt ein GUI-Fenster zur Rezeptauswahl und Mengenangabe (Nicht-Sprach-Version)."""
+def build_wakeword_manager_tab(
+    parent: tk.Widget,
+    wakewords: List[str],
+    allow_export: bool = False,
+    title_font: tuple = ("Arial", 14, "bold"),
+    label_font: tuple = ("Arial", 11),
+    btn_font: tuple = ("Arial", 10),
+) -> None:
+    """Baut einen Tab zum Erstellen, Importieren, Bearbeiten, Löschen und Exportieren von Wakewords."""
+    tk.Label(
+        parent,
+        text="Wakewords verwalten (z. B. 'hey computer'):",
+        font=title_font,
+        bg="#ecf0f1",
+    ).pack(anchor=tk.W, padx=15, pady=(15, 5))
+
+    list_frame = tk.Frame(parent, bg="white")
+    list_frame.pack(fill=tk.BOTH, expand=True, padx=15, pady=10)
+
+    scrollbar = tk.Scrollbar(list_frame)
+    scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
+
+    ww_listbox = tk.Listbox(
+        list_frame,
+        font=("Courier", 10),
+        yscrollcommand=scrollbar.set,
+        bg="white",
+        selectmode=tk.SINGLE,
+    )
+    ww_listbox.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+    scrollbar.config(command=ww_listbox.yview)
+
+    def refresh_listbox() -> None:
+        ww_listbox.delete(0, tk.END)
+        for ww in wakewords:
+            ww_listbox.insert(tk.END, f"🗣️ '{ww}'")
+
+    refresh_listbox()
+
+    def open_ww_dialog(existing_idx: Optional[int] = None) -> None:
+        dialog = tk.Toplevel(parent)
+        dialog.title("Wakeword bearbeiten" if existing_idx is not None else "Neues Wakeword")
+        dialog.geometry("400x160")
+        dialog.attributes("-topmost", True)
+
+        tk.Label(
+            dialog,
+            text="Wakeword eingeben:",
+            font=label_font,
+        ).pack(anchor=tk.W, padx=15, pady=(15, 5))
+
+        entry = tk.Entry(dialog, font=("Courier", 11), width=38)
+        entry.pack(padx=15, pady=5)
+        if existing_idx is not None and 0 <= existing_idx < len(wakewords):
+            entry.insert(0, wakewords[existing_idx])
+
+        def save_ww() -> None:
+            cleaned = " ".join(entry.get().strip().lower().split())
+            if not cleaned:
+                messagebox.showwarning("Fehler", "Bitte ein gültiges Wakeword eingeben!", parent=dialog)
+                return
+
+            if existing_idx is not None and 0 <= existing_idx < len(wakewords):
+                for idx, item in enumerate(wakewords):
+                    if idx != existing_idx and item == cleaned:
+                        messagebox.showwarning(
+                            "Hinweis", f"Wakeword '{cleaned}' existiert bereits!", parent=dialog
+                        )
+                        return
+                wakewords[existing_idx] = cleaned
+                log(f"Wakeword geändert: '{cleaned}'")
+            else:
+                if cleaned not in wakewords:
+                    wakewords.append(cleaned)
+                    log(f"Wakeword hinzugefügt: '{cleaned}'")
+                else:
+                    messagebox.showinfo(
+                        "Hinweis", f"Wakeword '{cleaned}' ist bereits vorhanden.", parent=dialog
+                    )
+                    return
+
+            refresh_listbox()
+            dialog.destroy()
+
+        tk.Button(
+            dialog,
+            text="✓ Speichern",
+            command=save_ww,
+            font=btn_font,
+            bg="#27ae60",
+            fg="white",
+            width=18,
+        ).pack(pady=12)
+
+    def edit_ww() -> None:
+        sel = ww_listbox.curselection()
+        if not sel:
+            messagebox.showinfo("Hinweis", "Bitte zuerst ein Wakeword auswählen.", parent=parent)
+            return
+        open_ww_dialog(existing_idx=sel[0])
+
+    def delete_ww() -> None:
+        sel = ww_listbox.curselection()
+        if not sel:
+            messagebox.showinfo("Hinweis", "Bitte zuerst ein Wakeword auswählen.", parent=parent)
+            return
+        idx = sel[0]
+        removed = wakewords.pop(idx)
+        refresh_listbox()
+        log(f"Wakeword entfernt: '{removed}'")
+
+    def import_ww() -> None:
+        file_path = filedialog.askopenfilename(
+            title="Wakewords importieren",
+            parent=parent,
+            filetypes=[
+                ("JSON-Dateien", "*.json"),
+                ("Text-Dateien", "*.txt"),
+                ("Alle Dateien", "*.*"),
+            ],
+        )
+        if not file_path:
+            return
+        try:
+            imported = load_wakewords_from_file(file_path)
+            added_count = 0
+            for ww in imported:
+                if ww not in wakewords:
+                    wakewords.append(ww)
+                    added_count += 1
+            refresh_listbox()
+            log(f"Wakewords importiert aus {file_path}: {added_count} neu hinzugefügt")
+            messagebox.showinfo(
+                "Import abgeschlossen",
+                f"{added_count} neue Wakewords aus '{os.path.basename(file_path)}' übernommen.",
+                parent=parent,
+            )
+        except Exception as e:
+            log(f"Fehler beim Importieren der Wakewords: {e}")
+            messagebox.showerror("Import-Fehler", f"Konnte Wakewords nicht importieren:\n{e}", parent=parent)
+
+    def export_ww() -> None:
+        if not wakewords:
+            messagebox.showwarning("Hinweis", "Keine Wakewords zum Exportieren vorhanden.", parent=parent)
+            return
+        file_path = filedialog.asksaveasfilename(
+            title="Wakewords exportieren",
+            parent=parent,
+            defaultextension=".json",
+            initialfile="wakewords.json",
+            filetypes=[
+                ("JSON-Datei", "*.json"),
+                ("Text-Datei", "*.txt"),
+            ],
+        )
+        if not file_path:
+            return
+        try:
+            export_wakewords_to_file(file_path, wakewords)
+            log(f"Wakewords exportiert nach {file_path}")
+            messagebox.showinfo(
+                "Export abgeschlossen",
+                f"Wakewords erfolgreich nach '{os.path.basename(file_path)}' exportiert.",
+                parent=parent,
+            )
+        except Exception as e:
+            log(f"Fehler beim Exportieren der Wakewords: {e}")
+            messagebox.showerror("Export-Fehler", f"Konnte Wakewords nicht exportieren:\n{e}", parent=parent)
+
+    btn_row = tk.Frame(parent, bg="#ecf0f1")
+    btn_row.pack(fill=tk.X, padx=15, pady=(0, 10))
+
+    tk.Button(
+        btn_row,
+        text="➕ Erstellen",
+        command=lambda: open_ww_dialog(None),
+        font=btn_font,
+        bg="#27ae60",
+        fg="white",
+        padx=10,
+    ).pack(side=tk.LEFT, padx=4)
+
+    tk.Button(
+        btn_row,
+        text="✏️ Bearbeiten",
+        command=edit_ww,
+        font=btn_font,
+        bg="#f39c12",
+        fg="white",
+        padx=10,
+    ).pack(side=tk.LEFT, padx=4)
+
+    tk.Button(
+        btn_row,
+        text="➖ Löschen",
+        command=delete_ww,
+        font=btn_font,
+        bg="#e74c3c",
+        fg="white",
+        padx=10,
+    ).pack(side=tk.LEFT, padx=4)
+
+    tk.Button(
+        btn_row,
+        text="📥 Importieren",
+        command=import_ww,
+        font=btn_font,
+        bg="#3498db",
+        fg="white",
+        padx=10,
+    ).pack(side=tk.LEFT, padx=4)
+
+    if allow_export:
+        tk.Button(
+            btn_row,
+            text="📤 Exportieren",
+            command=export_ww,
+            font=btn_font,
+            bg="#8e44ad",
+            fg="white",
+            padx=10,
+        ).pack(side=tk.LEFT, padx=4)
+
+
+# -------------------------------
+# Konfigurationsfenster (GUI)
+# -------------------------------
+def show_config_window() -> None:
+    """Öffnet ein GUI-Fenster zur Konfiguration mit Tabs."""
+    config = load_config()
+
+    window = tk.Toplevel()
+    window.title("Sprachassistent - Konfiguration")
+    window.geometry("800x680")
+    window.attributes("-topmost", True)
+
+    TITLE_FONT = ("Arial", 14, "bold")
+    LABEL_FONT = ("Arial", 11)
+    BTN_FONT = ("Arial", 10)
+
+    header_frame = tk.Frame(window, bg="#2c3e50", height=50)
+    header_frame.pack(fill=tk.X, side=tk.TOP)
+    tk.Label(
+        header_frame,
+        text="⚙️  Konfiguration",
+        font=("Arial", 16, "bold"),
+        bg="#2c3e50",
+        fg="white",
+    ).pack(pady=12)
+
+    notebook = ttk.Notebook(window)
+    notebook.pack(fill=tk.BOTH, expand=True, padx=10, pady=10)
+
+    # TAB 1: Allgemein & Ollama
+    tab1 = tk.Frame(notebook, bg="#ecf0f1")
+    notebook.add(tab1, text="📋 Allgemein")
+
+    debug_var = tk.BooleanVar(value=bool(config.get("debug_mode", False)))
+    debug_frame = tk.LabelFrame(
+        tab1, text="Debug-Modus", font=TITLE_FONT, bg="#ecf0f1", padx=15, pady=12
+    )
+    debug_frame.pack(fill=tk.X, padx=15, pady=8)
+    tk.Checkbutton(
+        debug_frame,
+        text="DEBUG-Modus aktivieren (Konsoleneingabe statt Sprache)",
+        variable=debug_var,
+        font=LABEL_FONT,
+        bg="#ecf0f1",
+        activebackground="#ecf0f1",
+    ).pack(anchor=tk.W)
+
+    tts_var = tk.BooleanVar(value=bool(config.get("tts_enabled", True)))
+    tts_frame = tk.LabelFrame(
+        tab1, text="Text-to-Speech", font=TITLE_FONT, bg="#ecf0f1", padx=15, pady=12
+    )
+    tts_frame.pack(fill=tk.X, padx=15, pady=8)
+    tk.Checkbutton(
+        tts_frame,
+        text="Text-to-Speech aktivieren (Sprachausgabe)",
+        variable=tts_var,
+        font=LABEL_FONT,
+        bg="#ecf0f1",
+        activebackground="#ecf0f1",
+    ).pack(anchor=tk.W)
+
+    logging_var = tk.BooleanVar(value=bool(config.get("logging_enabled", True)))
+    logging_frame = tk.LabelFrame(
+        tab1, text="Protokollierung", font=TITLE_FONT, bg="#ecf0f1", padx=15, pady=12
+    )
+    logging_frame.pack(fill=tk.X, padx=15, pady=8)
+    tk.Checkbutton(
+        logging_frame,
+        text="Logging aktivieren (Schreibe Logs in sprachlog.txt)",
+        variable=logging_var,
+        font=LABEL_FONT,
+        bg="#ecf0f1",
+        activebackground="#ecf0f1",
+    ).pack(anchor=tk.W)
+
+    ollama_frame = tk.LabelFrame(
+        tab1, text="Lokales LLM (Ollama)", font=TITLE_FONT, bg="#ecf0f1", padx=15, pady=12
+    )
+    ollama_frame.pack(fill=tk.X, padx=15, pady=8)
+
+    tk.Label(ollama_frame, text="Modell:", font=LABEL_FONT, bg="#ecf0f1").pack(anchor=tk.W)
+    ollama_model_var = tk.StringVar(
+        value=config.get("ollama_model", DEFAULT_OLLAMA_MODEL)
+    )
+    tk.Entry(
+        ollama_frame, textvariable=ollama_model_var, font=("Courier", 11), width=42
+    ).pack(anchor=tk.W, pady=(2, 6))
+
+    tk.Label(ollama_frame, text="Ollama-Host:", font=LABEL_FONT, bg="#ecf0f1").pack(
+        anchor=tk.W
+    )
+    ollama_host_var = tk.StringVar(
+        value=config.get("ollama_host", DEFAULT_OLLAMA_HOST)
+    )
+    tk.Entry(
+        ollama_frame, textvariable=ollama_host_var, font=("Courier", 11), width=42
+    ).pack(anchor=tk.W, pady=(2, 0))
+
+    # TAB 2: Musik-Pfade
+    tab2 = tk.Frame(notebook, bg="#ecf0f1")
+    notebook.add(tab2, text="🎵 Musik-Pfade")
+
+    tk.Label(
+        tab2, text="Verwalte deine Musik-Ordner:", font=TITLE_FONT, bg="#ecf0f1"
+    ).pack(anchor=tk.W, padx=15, pady=(15, 5))
+
+    listbox_frame = tk.Frame(tab2, bg="white")
+    listbox_frame.pack(fill=tk.BOTH, expand=True, padx=15, pady=10)
+
+    scrollbar = tk.Scrollbar(listbox_frame)
+    scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
+
+    paths_listbox = tk.Listbox(
+        listbox_frame,
+        font=("Courier", 10),
+        yscrollcommand=scrollbar.set,
+        bg="white",
+        selectmode=tk.SINGLE,
+    )
+    paths_listbox.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+    scrollbar.config(command=paths_listbox.yview)
+
+    music_paths = list(config.get("music_paths", [DEFAULT_MUSIC_PATH]))
+    for path in music_paths:
+        paths_listbox.insert(tk.END, f"📁 {path}")
+
+    button_frame = tk.Frame(tab2, bg="#ecf0f1")
+    button_frame.pack(fill=tk.X, padx=15, pady=10)
+
+    def add_path() -> None:
+        folder = filedialog.askdirectory(title="Musikordner auswählen")
+        if folder:
+            expanded = os.path.abspath(os.path.expanduser(folder))
+            if expanded not in music_paths:
+                music_paths.append(expanded)
+                paths_listbox.insert(tk.END, f"📁 {expanded}")
+                log(f"Pfad hinzugefügt: {expanded}")
+
+    def remove_path() -> None:
+        selection = paths_listbox.curselection()
+        if selection:
+            idx = selection[0]
+            path = music_paths.pop(idx)
+            paths_listbox.delete(idx)
+            log(f"Pfad entfernt: {path}")
+
+    tk.Button(
+        button_frame,
+        text="➕ Pfad hinzufügen",
+        command=add_path,
+        font=BTN_FONT,
+        bg="#27ae60",
+        fg="white",
+        padx=10,
+    ).pack(side=tk.LEFT, padx=5)
+    tk.Button(
+        button_frame,
+        text="➖ Pfad löschen",
+        command=remove_path,
+        font=BTN_FONT,
+        bg="#e74c3c",
+        fg="white",
+        padx=10,
+    ).pack(side=tk.LEFT, padx=5)
+
+    # TAB 3: Triggerwörter (Custom-Befehle)
+    tab3 = tk.Frame(notebook, bg="#ecf0f1")
+    notebook.add(tab3, text="⚡ Triggerwörter")
+
+    tk.Label(
+        tab3,
+        text="Eigene Triggerwörter und Befehle verwalten:",
+        font=TITLE_FONT,
+        bg="#ecf0f1",
+    ).pack(anchor=tk.W, padx=15, pady=(15, 5))
+
+    cmd_frame = tk.Frame(tab3, bg="white")
+    cmd_frame.pack(fill=tk.BOTH, expand=True, padx=15, pady=10)
+
+    cmd_scrollbar = tk.Scrollbar(cmd_frame)
+    cmd_scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
+
+    custom_commands: Dict[str, str] = dict(config.get("custom_commands", {}))
+    cmd_listbox = tk.Listbox(
+        cmd_frame, font=("Courier", 9), yscrollcommand=cmd_scrollbar.set, bg="white"
+    )
+    cmd_listbox.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+    cmd_scrollbar.config(command=cmd_listbox.yview)
+
+    def update_cmd_listbox() -> None:
+        cmd_listbox.delete(0, tk.END)
+        for trigger, command in custom_commands.items():
+            cmd_listbox.insert(tk.END, f"🎯 '{trigger}' → {command}")
+
+    update_cmd_listbox()
+
+    cmd_button_frame = tk.Frame(tab3, bg="#ecf0f1")
+    cmd_button_frame.pack(fill=tk.X, padx=15, pady=10)
+
+    def open_trigger_editor(existing_trigger: Optional[str] = None) -> None:
+        dialog = tk.Toplevel(window)
+        dialog.title(
+            "Triggerwort bearbeiten" if existing_trigger else "Neues Triggerwort"
+        )
+        dialog.geometry("420x220")
+        dialog.attributes("-topmost", True)
+
+        tk.Label(
+            dialog, text="Triggerwort (z.B. 'browser'):", font=LABEL_FONT
+        ).pack(anchor=tk.W, padx=15, pady=(15, 5))
+        trigger_entry = tk.Entry(dialog, font=("Courier", 11), width=42)
+        trigger_entry.pack(padx=15, pady=5)
+
+        tk.Label(
+            dialog, text="Befehl (z.B. 'brave-browser &'):", font=LABEL_FONT
+        ).pack(anchor=tk.W, padx=15, pady=(12, 5))
+        command_entry = tk.Entry(dialog, font=("Courier", 11), width=42)
+        command_entry.pack(padx=15, pady=5)
+
+        if existing_trigger is not None:
+            trigger_entry.insert(0, existing_trigger)
+            command_entry.insert(0, custom_commands.get(existing_trigger, ""))
+
+        def save_trigger_item() -> None:
+            new_trigger = trigger_entry.get().strip().lower()
+            new_command = command_entry.get().strip()
+            if not new_trigger or not new_command:
+                messagebox.showwarning("Fehler", "Bitte Triggerwort und Befehl ausfüllen!")
+                return
+            if new_trigger != existing_trigger and new_trigger in custom_commands:
+                messagebox.showwarning(
+                    "Fehler", f"Triggerwort '{new_trigger}' existiert bereits!"
+                )
+                return
+
+            if existing_trigger is not None and existing_trigger != new_trigger:
+                del custom_commands[existing_trigger]
+
+            custom_commands[new_trigger] = new_command
+            update_cmd_listbox()
+            log(f"Triggerwort gespeichert: '{new_trigger}' → {new_command}")
+            dialog.destroy()
+
+        tk.Button(
+            dialog,
+            text="✓ Speichern",
+            command=save_trigger_item,
+            font=BTN_FONT,
+            bg="#27ae60",
+            fg="white",
+            width=20,
+        ).pack(pady=15)
+
+    def edit_custom_command() -> None:
+        selection = cmd_listbox.curselection()
+        if selection:
+            idx = selection[0]
+            trigger = list(custom_commands.keys())[idx]
+            open_trigger_editor(existing_trigger=trigger)
+        else:
+            messagebox.showinfo(
+                "Hinweis", "Bitte zuerst ein Triggerwort zum Bearbeiten auswählen."
+            )
+
+    def remove_custom_command() -> None:
+        selection = cmd_listbox.curselection()
+        if selection:
+            idx = selection[0]
+            trigger = list(custom_commands.keys())[idx]
+            del custom_commands[trigger]
+            update_cmd_listbox()
+            log(f"Triggerwort gelöscht: {trigger}")
+
+    tk.Button(
+        cmd_button_frame,
+        text="➕ Triggerwort hinzufügen",
+        command=lambda: open_trigger_editor(None),
+        font=BTN_FONT,
+        bg="#3498db",
+        fg="white",
+        padx=10,
+    ).pack(side=tk.LEFT, padx=5)
+    tk.Button(
+        cmd_button_frame,
+        text="✏️ Bearbeiten",
+        command=edit_custom_command,
+        font=BTN_FONT,
+        bg="#f39c12",
+        fg="white",
+        padx=10,
+    ).pack(side=tk.LEFT, padx=5)
+    tk.Button(
+        cmd_button_frame,
+        text="➖ Löschen",
+        command=remove_custom_command,
+        font=BTN_FONT,
+        bg="#e74c3c",
+        fg="white",
+        padx=10,
+    ).pack(side=tk.LEFT, padx=5)
+
+    # TAB 4: Wakewords (Erstellen, Importieren, Exportieren)
+    tab4 = tk.Frame(notebook, bg="#ecf0f1")
+    notebook.add(tab4, text="🗣️ Wakewords")
+    wakewords_list = normalize_wakewords(config.get("wakewords"))
+    build_wakeword_manager_tab(
+        parent=tab4,
+        wakewords=wakewords_list,
+        allow_export=True,
+        title_font=TITLE_FONT,
+        label_font=LABEL_FONT,
+        btn_font=BTN_FONT,
+    )
+
+    footer_frame = tk.Frame(window, bg="#34495e")
+    footer_frame.pack(fill=tk.X, side=tk.BOTTOM)
+
+    def save_settings() -> None:
+        global DEBUG, TTS_ENABLED, LOGGING_ENABLED
+        new_config = {
+            "debug_mode": bool(debug_var.get()),
+            "tts_enabled": bool(tts_var.get()),
+            "logging_enabled": bool(logging_var.get()),
+            "ollama_model": ollama_model_var.get().strip() or DEFAULT_OLLAMA_MODEL,
+            "ollama_host": ollama_host_var.get().strip() or DEFAULT_OLLAMA_HOST,
+            "music_paths": music_paths or [DEFAULT_MUSIC_PATH],
+            "wakewords": normalize_wakewords(wakewords_list),
+            "custom_commands": custom_commands,
+        }
+        if save_config(new_config):
+            DEBUG = new_config["debug_mode"]
+            TTS_ENABLED = new_config["tts_enabled"]
+            LOGGING_ENABLED = new_config["logging_enabled"]
+            setup_ollama()
+            messagebox.showinfo("✓ Erfolg", "Einstellungen gespeichert und aktiviert!")
+            window.destroy()
+        else:
+            messagebox.showerror(
+                "✗ Fehler", "Fehler beim Speichern der Einstellungen!"
+            )
+
+    tk.Button(
+        footer_frame,
+        text="💾 Speichern",
+        command=save_settings,
+        font=("Arial", 12, "bold"),
+        bg="#27ae60",
+        fg="white",
+        padx=20,
+        pady=10,
+    ).pack(pady=10)
+
+
+def show_initial_setup_window() -> None:
+    """Öffnet das Setup-Fenster beim ersten Start."""
+    config = load_config()
+
+    try:
+        window = tk.Toplevel()
+        window.title("Sprachassistent - Erster Setup")
+        window.geometry("800x600")
+        window.attributes("-topmost", True)
+    except Exception as e:
+        print(f"Fehler beim Erstellen des Setup-Fensters: {e}")
+        save_config(get_default_config())
+        return
+
+    TITLE_FONT = ("Arial", 14, "bold")
+    LABEL_FONT = ("Arial", 11)
+    BTN_FONT = ("Arial", 10)
+
+    header_frame = tk.Frame(window, bg="#2c3e50", height=50)
+    header_frame.pack(fill=tk.X, side=tk.TOP)
+    tk.Label(
+        header_frame,
+        text="🚀 Willkommen! Erster Setup",
+        font=("Arial", 16, "bold"),
+        bg="#2c3e50",
+        fg="white",
+    ).pack(pady=12)
+
+    tk.Label(
+        window,
+        text="Konfiguriere die Grundeinstellungen für deinen Sprachassistenten.",
+        font=("Arial", 11),
+        fg="#34495e",
+    ).pack(pady=10)
+
+    notebook = ttk.Notebook(window)
+    notebook.pack(fill=tk.BOTH, expand=True, padx=10, pady=10)
+
+    tab1 = tk.Frame(notebook, bg="#ecf0f1")
+    notebook.add(tab1, text="⚙️ Einstellungen")
+
+    tts_var = tk.BooleanVar(value=bool(config.get("tts_enabled", True)))
+    tts_frame = tk.LabelFrame(
+        tab1, text="Text-to-Speech", font=TITLE_FONT, bg="#ecf0f1", padx=15, pady=12
+    )
+    tts_frame.pack(fill=tk.X, padx=15, pady=10)
+    tk.Checkbutton(
+        tts_frame,
+        text="Text-to-Speech aktivieren (Sprachausgabe)",
+        variable=tts_var,
+        font=LABEL_FONT,
+        bg="#ecf0f1",
+        activebackground="#ecf0f1",
+    ).pack(anchor=tk.W)
+
+    logging_var = tk.BooleanVar(value=bool(config.get("logging_enabled", True)))
+    logging_frame = tk.LabelFrame(
+        tab1, text="Protokollierung", font=TITLE_FONT, bg="#ecf0f1", padx=15, pady=12
+    )
+    logging_frame.pack(fill=tk.X, padx=15, pady=10)
+    tk.Checkbutton(
+        logging_frame,
+        text="Logging aktivieren (Schreibe Logs in sprachlog.txt)",
+        variable=logging_var,
+        font=LABEL_FONT,
+        bg="#ecf0f1",
+        activebackground="#ecf0f1",
+    ).pack(anchor=tk.W)
+
+    ollama_frame = tk.LabelFrame(
+        tab1, text="Lokales LLM (Ollama)", font=TITLE_FONT, bg="#ecf0f1", padx=15, pady=12
+    )
+    ollama_frame.pack(fill=tk.X, padx=15, pady=10)
+    tk.Label(ollama_frame, text="Ollama-Modell:", font=LABEL_FONT, bg="#ecf0f1").pack(
+        anchor=tk.W
+    )
+    ollama_model_var = tk.StringVar(
+        value=config.get("ollama_model", DEFAULT_OLLAMA_MODEL)
+    )
+    tk.Entry(
+        ollama_frame, textvariable=ollama_model_var, font=("Courier", 11), width=42
+    ).pack(anchor=tk.W, pady=(2, 0))
+
+    tab2 = tk.Frame(notebook, bg="#ecf0f1")
+    notebook.add(tab2, text="🎵 Musik-Pfade")
+
+    tk.Label(
+        tab2, text="Verwalte deine Musik-Ordner:", font=TITLE_FONT, bg="#ecf0f1"
+    ).pack(anchor=tk.W, padx=15, pady=(15, 5))
+
+    listbox_frame = tk.Frame(tab2, bg="white")
+    listbox_frame.pack(fill=tk.BOTH, expand=True, padx=15, pady=10)
+
+    scrollbar = tk.Scrollbar(listbox_frame)
+    scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
+
+    paths_listbox = tk.Listbox(
+        listbox_frame,
+        font=("Courier", 10),
+        yscrollcommand=scrollbar.set,
+        bg="white",
+        selectmode=tk.SINGLE,
+    )
+    paths_listbox.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+    scrollbar.config(command=paths_listbox.yview)
+
+    music_paths = list(config.get("music_paths", [DEFAULT_MUSIC_PATH]))
+    for path in music_paths:
+        paths_listbox.insert(tk.END, f"📁 {path}")
+
+    button_frame = tk.Frame(tab2, bg="#ecf0f1")
+    button_frame.pack(fill=tk.X, padx=15, pady=10)
+
+    def add_path() -> None:
+        folder = filedialog.askdirectory(title="Musikordner auswählen")
+        if folder:
+            expanded = os.path.abspath(os.path.expanduser(folder))
+            if expanded not in music_paths:
+                music_paths.append(expanded)
+                paths_listbox.insert(tk.END, f"📁 {expanded}")
+                log(f"Pfad hinzugefügt: {expanded}")
+
+    def remove_path() -> None:
+        selection = paths_listbox.curselection()
+        if selection:
+            idx = selection[0]
+            path = music_paths.pop(idx)
+            paths_listbox.delete(idx)
+            log(f"Pfad entfernt: {path}")
+
+    tk.Button(
+        button_frame,
+        text="➕ Pfad hinzufügen",
+        command=add_path,
+        font=BTN_FONT,
+        bg="#27ae60",
+        fg="white",
+        padx=10,
+    ).pack(side=tk.LEFT, padx=5)
+    tk.Button(
+        button_frame,
+        text="➖ Pfad löschen",
+        command=remove_path,
+        font=BTN_FONT,
+        bg="#e74c3c",
+        fg="white",
+        padx=10,
+    ).pack(side=tk.LEFT, padx=5)
+
+    # TAB 3 im Setup: Wakewords erstellen & importieren
+    tab3 = tk.Frame(notebook, bg="#ecf0f1")
+    notebook.add(tab3, text="🗣️ Wakewords")
+    setup_wakewords = normalize_wakewords(config.get("wakewords"))
+    build_wakeword_manager_tab(
+        parent=tab3,
+        wakewords=setup_wakewords,
+        allow_export=False,
+        title_font=TITLE_FONT,
+        label_font=LABEL_FONT,
+        btn_font=BTN_FONT,
+    )
+
+    footer_frame = tk.Frame(window, bg="#34495e")
+    footer_frame.pack(fill=tk.X, side=tk.BOTTOM)
+
+    def save_settings() -> None:
+        global TTS_ENABLED, LOGGING_ENABLED
+        new_config = {
+            "debug_mode": False,
+            "tts_enabled": bool(tts_var.get()),
+            "logging_enabled": bool(logging_var.get()),
+            "ollama_model": ollama_model_var.get().strip() or DEFAULT_OLLAMA_MODEL,
+            "ollama_host": config.get("ollama_host", DEFAULT_OLLAMA_HOST),
+            "music_paths": music_paths or [DEFAULT_MUSIC_PATH],
+            "wakewords": normalize_wakewords(setup_wakewords),
+            "custom_commands": dict(config.get("custom_commands", {})),
+        }
+        if save_config(new_config):
+            TTS_ENABLED = new_config["tts_enabled"]
+            LOGGING_ENABLED = new_config["logging_enabled"]
+            setup_ollama()
+            messagebox.showinfo("✓ Erfolg", "Setup abgeschlossen! Einstellungen gespeichert.")
+            window.destroy()
+        else:
+            messagebox.showerror(
+                "✗ Fehler", "Fehler beim Speichern der Einstellungen!"
+            )
+
+    tk.Button(
+        footer_frame,
+        text="💾 Setup abschließen",
+        command=save_settings,
+        font=("Arial", 12, "bold"),
+        bg="#27ae60",
+        fg="white",
+        padx=20,
+        pady=10,
+    ).pack(pady=10)
+
+
+# -------------------------------
+# GUI-Helfer für Rezeptanzeige
+# -------------------------------
+def show_rezepte_gui() -> bool:
+    """Zeigt ein GUI-Fenster zur Rezeptauswahl und Mengenangabe."""
     rezepte_list = get_rezepte()
-    
-    # Hauptfenster
-    root = tk.Tk()
-    root.title("Rezeptauswahl")
-    root.geometry("400x300")
-    root.attributes('-topmost', True) 
-    
-    selected_rezept = tk.StringVar()
-    
-    # Label
-    label = tk.Label(root, text="Wähle ein Rezept:", font=("Arial", 12, "bold"))
-    label.pack(pady=10)
-    
-    # Rezept-Listbox
-    listbox = tk.Listbox(root, font=("Arial", 11), height=6, width=40)
+
+    root_win = tk.Tk()
+    root_win.title("Rezeptauswahl")
+    root_win.geometry("400x300")
+    root_win.attributes("-topmost", True)
+
+    tk.Label(root_win, text="Wähle ein Rezept:", font=("Arial", 12, "bold")).pack(
+        pady=10
+    )
+
+    listbox = tk.Listbox(root_win, font=("Arial", 11), height=6, width=40)
     for rezept in rezepte_list:
         listbox.insert(tk.END, rezept)
     listbox.pack(pady=10)
-    
-    def on_select():
+
+    def on_select() -> None:
         selection = listbox.curselection()
         if selection:
             rezept = listbox.get(selection[0])
             menge_str = simpledialog.askstring(
                 "Menge eingeben",
                 f"Menge für {rezept}:\n(Standard: 1)",
-                parent=root
+                parent=root_win,
             )
-            
+
             if menge_str is not None:
                 if not menge_str.strip():
                     menge_str = "1"
-                
+
                 if ist_zahl(menge_str):
                     rezept_data = get_rezept_zutaten(rezept, menge_str)
+                    if not rezept_data:
+                        messagebox.showerror(
+                            "Fehler",
+                            f"Rezept '{rezept}' konnte nicht geladen werden.",
+                            parent=root_win,
+                        )
+                        return
+
                     result_text = format_rezept(rezept_data)
-                    
-                    # Ergebnis-Fenster
-                    result_window = tk.Toplevel(root)
+
+                    result_window = tk.Toplevel(root_win)
                     result_window.title(rezept)
                     result_window.geometry("600x500")
-                    
-                    text_widget = tk.Text(result_window, font=("Courier", 10), wrap=tk.WORD)
+
+                    text_widget = tk.Text(
+                        result_window, font=("Courier", 10), wrap=tk.WORD
+                    )
                     text_widget.pack(fill=tk.BOTH, expand=True, padx=10, pady=10)
                     text_widget.insert(tk.END, result_text)
                     text_widget.config(state=tk.DISABLED)
-                    
+
                     scrollbar = tk.Scrollbar(text_widget)
                     scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
                     text_widget.config(yscrollcommand=scrollbar.set)
                     scrollbar.config(command=text_widget.yview)
-                    
+
                     log(f"Rezept angezeigt: {rezept} (Menge: {menge_str})")
                 else:
-                    messagebox.showerror("Fehler", "Bitte geben Sie eine gültige Zahl ein.", parent=root)
+                    messagebox.showerror(
+                        "Fehler", "Bitte geben Sie eine gültige Zahl ein.", parent=root_win
+                    )
         else:
-            messagebox.showwarning("Hinweis", "Bitte wähle ein Rezept aus.", parent=root)
-    
-    # Button
-    btn = tk.Button(root, text="Rezept anzeigen", font=("Arial", 11), command=on_select, bg="lightblue")
-    btn.pack(pady=10)
-    
-    root.mainloop()
+            messagebox.showwarning(
+                "Hinweis", "Bitte wähle ein Rezept aus.", parent=root_win
+            )
+
+    tk.Button(
+        root_win,
+        text="Rezept anzeigen",
+        font=("Arial", 11),
+        command=on_select,
+        bg="lightblue",
+    ).pack(pady=10)
+
+    root_win.mainloop()
     return True
 
-# -------------------------------
-# GUI-Funktionen für Main-Thread (via Queue)
-# -------------------------------
-def show_rezept_selection_window(rezepte_list):
-    """Erstellt Rezeptauswahl-Fenster im Main-Thread."""
-    window = tk.Toplevel()
-    window.title("Rezeptauswahl")
-    window.geometry("500x350")
-    window.attributes('-topmost', True)
-    
-    result = {"selected": None, "closed": False}
-    
-    label = tk.Label(window, text="Verfügbare Rezepte:", font=("Arial", 14, "bold"))
-    label.pack(pady=15)
-    
-    frame = tk.Frame(window)
-    frame.pack(pady=10, fill=tk.BOTH, expand=True, padx=20)
-    
-    for i, rezept in enumerate(rezepte_list, 1):
-        rezept_label = tk.Label(
-            frame, 
-            text=f"{i}. {rezept}", 
-            font=("Arial", 12),
-            justify=tk.LEFT,
-            padx=20,
-            pady=10,
-            anchor=tk.W
-        )
-        rezept_label.pack(fill=tk.X)
-    
-    info_label = tk.Label(
-        window, 
-        text="Sag die Rezept-Nummer (z.B. 'eins', 'zwei', '1', '2')", 
-        font=("Arial", 10, "italic"),
-        fg="blue"
-    )
-    info_label.pack(pady=10)
-    
-    def on_close():
-        result["closed"] = True
-        window.destroy()
-    
-    btn = tk.Button(window, text="Bitte warten...", font=("Arial", 11), 
-                   command=on_close, bg="lightgray", height=2)
-    btn.pack(pady=10, fill=tk.X, padx=20)
-    
-    window.protocol("WM_DELETE_WINDOW", on_close)
-    
-    return window, result
 
-
-def show_menge_window(found_rezept):
-    """Erstellt Mengen-Fenster im Main-Thread."""
-    window = tk.Toplevel()
-    window.title("Mengenabfrage")
-    window.geometry("500x250")
-    window.attributes('-topmost', True)
-    
-    result = {"menge": None, "closed": False}
-    
-    label = tk.Label(window, text=f"Rezept: {found_rezept}", font=("Arial", 14, "bold"))
-    label.pack(pady=15)
-    
-    question = tk.Label(window, text="Wie viele Portionen?", font=("Arial", 12))
-    question.pack(pady=10)
-    
-    info_label = tk.Label(
-        window, 
-        text="Sag die Menge (z.B. 'zwei', 'acht', '1', '5') oder 'ok' für Standard (1)", 
-        font=("Arial", 10, "italic"),
-        fg="blue"
-    )
-    info_label.pack(pady=10)
-    
-    def on_close():
-        result["closed"] = True
-        window.destroy()
-    
-    btn = tk.Button(window, text="Bitte warten...", font=("Arial", 11), 
-                   command=on_close, bg="lightgray", height=2)
-    btn.pack(pady=10, fill=tk.X, padx=20)
-    
-    window.protocol("WM_DELETE_WINDOW", on_close)
-    
-    return window, result
-
-
-def show_rezept_result_window(rezept_name, result_text):
+def show_rezept_result_window(rezept_name: str, result_text: str):
     """Erstellt finales Rezept-Fenster im Main-Thread."""
     window = tk.Toplevel()
     window.title(rezept_name)
-    window.attributes('-topmost', True)
-    
+    window.attributes("-topmost", True)
+
     screen_width = window.winfo_screenwidth()
     screen_height = window.winfo_screenheight()
     window.geometry(f"{screen_width}x{screen_height}+0+0")
-    
+
     text_widget = tk.Text(window, font=("Courier", 12), wrap=tk.WORD)
     text_widget.pack(fill=tk.BOTH, expand=True, padx=10, pady=10)
     text_widget.insert(tk.END, result_text)
     text_widget.config(state=tk.DISABLED)
-    
+
     scrollbar = tk.Scrollbar(text_widget)
     scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
     text_widget.config(yscrollcommand=scrollbar.set)
     scrollbar.config(command=text_widget.yview)
-    
+
     close_btn = tk.Button(
-        window, 
-        text="Klick zum Schließen", 
-        font=("Arial", 12, "bold"), 
+        window,
+        text="Klick zum Schließen",
+        font=("Arial", 12, "bold"),
         command=window.destroy,
         bg="lightcoral",
-        height=2
+        height=2,
     )
     close_btn.pack(fill=tk.X, padx=10, pady=10)
-    
+
     log("Rezept-Fenster angezeigt")
     return window
 
-def read_recipe_aloud(rezept_data):
+
+def read_recipe_aloud(rezept_data: Optional[Dict[str, Any]]) -> None:
     """Liest ein Rezept laut vor."""
     log("DEBUG: read_recipe_aloud GESTARTET")
     if not rezept_data:
+        log("Kein gültiges Rezept zum Vorlesen vorhanden.")
         return
 
     speak(f"Das Rezept für {rezept_data['name']}.")
-    time.sleep(1)  # Warte, bis TTS-Thread startet
-    
+    time.sleep(0.5)
+
     speak("Die Zutaten sind:")
-    time.sleep(1)  # Warte, bis TTS-Thread startet
-    for zutat in rezept_data['zutaten']:
+    time.sleep(0.5)
+    for zutat in rezept_data.get("zutaten", []):
+        if shutdown_event.is_set():
+            return
         speak(zutat)
-        time.sleep(1.5)  # Längere Pause für Lesbarkeit
+        time.sleep(1.0)
 
     speak("Die Zubereitung:")
-    time.sleep(1)  # Warte, bis TTS-Thread startet
-    for i, schritt in enumerate(rezept_data['zubereitung'], 1):
+    time.sleep(0.5)
+    for i, schritt in enumerate(rezept_data.get("zubereitung", []), 1):
+        if shutdown_event.is_set():
+            return
         speak(f"Schritt {i}: {schritt}")
-        time.sleep(2)  # Längere Pause zwischen Schritten
-    
+        time.sleep(1.5)
+
     log("DEBUG: read_recipe_aloud BEENDET")
 
-# -------------------------------
-# Sprachgesteuerte Rezeptauswahl
-# -------------------------------
-# -------------------------------
-# Sprachgesteuerte Rezeptauswahl
-# -------------------------------
 
-def show_rezept_by_speech():
+def recognize_short_speech(
+    recognizer, duration_sec: int = 5, use_partial_fallback: bool = True
+) -> str:
+    """Nimmt Sprache für eine begrenzte Zeit auf und beendet `arecord` zuverlässig."""
+    proc: Optional[subprocess.Popen] = None
+    recognized = ""
+    try:
+        proc = subprocess.Popen(
+            [
+                "arecord",
+                "-f",
+                "S16_LE",
+                "-r",
+                "16000",
+                "-c",
+                "1",
+                "-d",
+                str(duration_sec),
+                "-q",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        )
+        while not shutdown_event.is_set():
+            if proc.stdout is None:
+                break
+            data = proc.stdout.read(4096)
+            if not data:
+                break
+            if recognizer.AcceptWaveform(data):
+                candidate = (
+                    json.loads(recognizer.Result()).get("text", "").lower().strip()
+                )
+                if candidate and candidate != "[unk]":
+                    recognized = candidate
+                    log(f"Sprache erkannt: {recognized}")
+                    break
+
+        if not recognized and not shutdown_event.is_set():
+            final_text = (
+                json.loads(recognizer.FinalResult()).get("text", "").lower().strip()
+            )
+            if final_text and final_text != "[unk]":
+                recognized = final_text
+                log(f"Sprache (Final): {recognized}")
+            elif use_partial_fallback:
+                partial_text = (
+                    json.loads(recognizer.PartialResult())
+                    .get("partial", "")
+                    .lower()
+                    .strip()
+                )
+                if partial_text and partial_text != "[unk]":
+                    recognized = partial_text
+                    log(f"Sprache (Partial): {recognized}")
+    except Exception as e:
+        log(f"Fehler bei Spracherkennung: {e}")
+    finally:
+        stop_proc(proc)
+
+    return recognized
+
+
+def show_rezept_by_speech() -> bool:
     """Fragt per Sprache Rezept-Nummer und Menge ab und zeigt das Ergebnis in einer GUI an."""
     log("DEBUG: show_rezept_by_speech GESTARTET")
     rezepte_list = get_rezepte()
@@ -1232,61 +1825,63 @@ def show_rezept_by_speech():
         speak("Es sind keine Rezepte verfügbar.")
         return False
 
-    # Zahlwörter Mapping
     zahlworte = {
-        "null": "0", "noll": "0", "eins": "1", "one": "1", "ein": "1",
-        "zwei": "2", "two": "2", "drei": "3", "three": "3",
-        "vier": "4", "four": "4", "fünf": "5", "five": "5",
-        "sechs": "6", "six": "6", "sieben": "7", "seven": "7",
-        "acht": "8", "eight": "8", "neun": "9", "nine": "9",
-        "zehn": "10", "ten": "10",
+        "null": "0",
+        "noll": "0",
+        "eins": "1",
+        "one": "1",
+        "ein": "1",
+        "zwei": "2",
+        "two": "2",
+        "drei": "3",
+        "three": "3",
+        "vier": "4",
+        "four": "4",
+        "fünf": "5",
+        "five": "5",
+        "sechs": "6",
+        "six": "6",
+        "sieben": "7",
+        "seven": "7",
+        "acht": "8",
+        "eight": "8",
+        "neun": "9",
+        "nine": "9",
+        "zehn": "10",
+        "ten": "10",
     }
 
-    def extract_number(text):
-        """Extrahiert eine Zahl aus Text (Zahl oder Zahlwort)."""
-        text = text.lower().strip()
-        words = text.split()
-        for word in words:
+    def extract_number(text: str) -> Optional[int]:
+        for word in text.lower().strip().split():
             if word in zahlworte:
                 return int(zahlworte[word])
             if ist_zahl(word):
                 return int(float(word))
         return None
 
-    # --- Schritt 1: Rezepte vorlesen ---
     speak("Welches Rezept möchtest du sehen?")
     time.sleep(0.2)
     for i, rezept in enumerate(rezepte_list, 1):
+        if shutdown_event.is_set():
+            return False
         speak(f"Nummer {i}: {rezept}")
-        time.sleep(0.5)
+        time.sleep(0.4)
 
-    # --- Schritt 2: Spracheingabe für Rezeptnummer ---
     rezept_input = ""
     if DEBUG:
-        rezept_input = input("\nDEBUG > Rezept-Nummer eingeben: ").strip()
+        while not shutdown_event.is_set():
+            line = read_stdin_line("\nDEBUG > Rezept-Nummer eingeben: ", timeout=0.5)
+            if line is not None:
+                rezept_input = line.strip().lower()
+                break
     else:
-        log("Sag die Rezept-Nummer:")
         if model_en is None:
             log("FEHLER: Spracherkennung nicht verfügbar. Bitte aktiviere DEBUG-Modus.")
             return False
-        try:
-            proc = subprocess.Popen(["arecord", "-f", "S16_LE", "-r", "16000", "-c", "1", "-d", "5", "-q"], stdout=subprocess.PIPE)
-            rec_rezept = vosk.KaldiRecognizer(model_en, 16000)
-            while True:
-                data = proc.stdout.read(4096)
-                if len(data) == 0: break
-                if rec_rezept.AcceptWaveform(data):
-                    rezept_input = json.loads(rec_rezept.Result()).get("text", "").lower().strip()
-                    log(f"Sprache erkannt: {rezept_input}")
-                    break
-            if not rezept_input:
-                rezept_input = json.loads(rec_rezept.FinalResult()).get("text", "").lower().strip()
-                log(f"Sprache (Final): {rezept_input}")
-        except Exception as e:
-            log(f"Fehler bei Spracherkennung für Rezept: {e}")
-            return False
+        log("Sag die Rezept-Nummer:")
+        rec_rezept = vosk.KaldiRecognizer(model_en, 16000)
+        rezept_input = recognize_short_speech(rec_rezept, duration_sec=5)
 
-    # Nummer extrahieren
     idx = extract_number(rezept_input)
     if idx is None or idx < 1 or idx > len(rezepte_list):
         log("Ungültige Rezeptnummer erkannt.")
@@ -1297,68 +1892,51 @@ def show_rezept_by_speech():
     log(f"Rezept ausgewählt: {found_rezept}")
     speak(f"Rezept {found_rezept} ausgewählt.")
 
-    # --- Schritt 3: Menge abfragen ---
     speak("Wie viele Portionen?")
     menge_input = ""
     if DEBUG:
-        menge_input = input("DEBUG > Menge eingeben: ").strip().lower()
+        while not shutdown_event.is_set():
+            line = read_stdin_line("DEBUG > Menge eingeben: ", timeout=0.5)
+            if line is not None:
+                menge_input = line.strip().lower()
+                break
     else:
-        log("Sag die Menge:")
-        try:
-            proc = subprocess.Popen(["arecord", "-f", "S16_LE", "-r", "16000", "-c", "1", "-d", "5", "-q"], stdout=subprocess.PIPE)
+        if model_en is not None:
+            log("Sag die Menge:")
             rec_menge = vosk.KaldiRecognizer(model_en, 16000)
-            while True:
-                data = proc.stdout.read(4096)
-                if len(data) == 0: break
-                if rec_menge.AcceptWaveform(data):
-                    menge_input = json.loads(rec_menge.Result()).get("text", "").lower().strip()
-                    log(f"Sprache erkannt: {menge_input}")
-                    break
-            if not menge_input:
-                menge_input = json.loads(rec_menge.FinalResult()).get("text", "").lower().strip()
-                log(f"Sprache (Final): {menge_input}")
-        except Exception as e:
-            log(f"Fehler bei Spracherkennung für Menge: {e}")
-            menge_input = "1" # Fallback
+            menge_input = recognize_short_speech(rec_menge, duration_sec=5)
 
-    # Menge extrahieren
     menge = "1"
     if menge_input and "ok" not in menge_input:
         num = extract_number(menge_input)
         if num is not None:
             menge = str(num)
-    
+
     log(f"Menge: {menge}")
     speak(f"{menge} Portionen.")
 
-    # --- Schritt 4: Rezept-Ergebnis anzeigen ---
     rezept_data = get_rezept_zutaten(found_rezept, menge)
+    if not rezept_data:
+        log(f"Rezeptdaten konnten nicht geladen werden: {found_rezept}")
+        speak("Das Rezept konnte nicht geladen werden.")
+        return False
+
     result_text = format_rezept(rezept_data)
-    # GUI-Anzeige in die Queue für den Main-Thread legen
     gui_queue.put(("show_rezept_result", found_rezept, result_text))
-    
-    # --- Schritt 5: Fragen, ob das Rezept vorgelesen werden soll ---
+
     speak("Möchtest du, dass ich das Rezept vorlese?")
     read_aloud_input = ""
     if DEBUG:
-        read_aloud_input = input("DEBUG > Vorlesen (ja/nein): ").strip().lower()
+        while not shutdown_event.is_set():
+            line = read_stdin_line("DEBUG > Vorlesen (ja/nein): ", timeout=0.5)
+            if line is not None:
+                read_aloud_input = line.strip().lower()
+                break
     else:
-        log("Sag 'ja' zum Vorlesen oder warte.")
-        try:
-            proc = subprocess.Popen(["arecord", "-f", "S16_LE", "-r", "16000", "-c", "1", "-d", "4", "-q"], stdout=subprocess.PIPE)
+        if model_en is not None:
+            log("Sag 'ja' zum Vorlesen oder warte.")
             rec_read = vosk.KaldiRecognizer(model_en, 16000)
-            while True:
-                data = proc.stdout.read(4096)
-                if len(data) == 0: break
-                if rec_read.AcceptWaveform(data):
-                    read_aloud_input = json.loads(rec_read.Result()).get("text", "").lower().strip()
-                    log(f"Sprache erkannt: {read_aloud_input}")
-                    break
-            if not read_aloud_input:
-                read_aloud_input = json.loads(rec_read.FinalResult()).get("text", "").lower().strip()
-                log(f"Sprache (Final): {read_aloud_input}")
-        except Exception as e:
-            log(f"Fehler bei Spracherkennung für Vorlesen: {e}")
+            read_aloud_input = recognize_short_speech(rec_read, duration_sec=4)
 
     if "ja" in read_aloud_input or "yes" in read_aloud_input:
         read_recipe_aloud(rezept_data)
@@ -1371,71 +1949,69 @@ def show_rezept_by_speech():
 
 
 # -------------------------------
-# Sprachassistent-Thread
+# Befehlsverarbeitung
 # -------------------------------
-def process_command(cmd_text):
+def process_command(cmd_text: str) -> None:
     """Verarbeitet einen einzelnen Befehlstext."""
-    global gemini_mode_active
+    global llm_mode_active
 
     if not cmd_text:
         return
 
     found = False
-    
-    # Prüfen, ob wir im Gemini-Modus sind
-    if gemini_mode_active:
-        # Prüfen, ob der Modus beendet werden soll
-        if "gemini ende" in cmd_text:
-            gemini_mode_active = False
-            log("Gemini-Modus beendet.")
-            speak("Gemini-Modus beendet.")
+
+    if llm_mode_active:
+        if "ki ende" in cmd_text or "ollama ende" in cmd_text:
+            llm_mode_active = False
+            log("Lokaler LLM-Modus beendet.")
+            speak("Lokaler LLM-Modus beendet.")
             found = True
         else:
-            # Ansonsten die Eingabe direkt an Gemini senden
-            log(f"Sende an Gemini (Chat-Modus): {cmd_text}")
-            gemini_response = ask_gemini(cmd_text)
-            speak(gemini_response)
+            log(f"Sende an lokales Ollama (Chat-Modus): {cmd_text}")
+            llm_response = ask_ollama(cmd_text)
+            speak(llm_response)
             found = True
     else:
-        # Normaler Befehlsmodus
-        if "gemini" in cmd_text:
-            gemini_mode_active = True
-            log("Gemini-Modus aktiviert. Sag 'gemini ende' zum Beenden.")
-            speak("Gemini-Modus aktiviert.")
+        if "ki" in cmd_text or "ollama" in cmd_text:
+            llm_mode_active = True
+            log("Lokaler LLM-Modus aktiviert. Sag 'ki ende' zum Beenden.")
+            speak("Lokaler LLM-Modus aktiviert.")
             found = True
 
-        # Stopp-Kommando erkennen
         elif "stopp" in cmd_text or "stop" in cmd_text or "ende" in cmd_text:
-            # Stoppe Medien (Musik/Podcast) und auch TTS
             media_stopped = stop_media()
             stop_tts()
             if media_stopped:
-                found = True
+                log("Medien und TTS gestoppt")
             else:
-                log("Medien/TTS gestoppt")
-                found = True
+                log("TTS gestoppt")
+            found = True
 
-        # Next/Nächsten-Kommando erkennen
         elif "next" in cmd_text or "nächsten" in cmd_text or "nächster" in cmd_text:
             if stop_media():
-                if current_playback_type == 'music':
+                if current_playback_type == "music":
                     log("Spiele nächstes Lied")
                     play_random_music()
-                elif current_playback_type == 'podcast':
+                elif current_playback_type == "podcast":
                     log("Spiele nächsten Podcast")
                     play_random_podcast()
                 found = True
-        
-        # Podcast-Kommando
+
         elif "podcast" in cmd_text:
             if play_random_podcast():
                 found = True
 
-        # Musikkommandos erkennen
-        elif any(k in cmd_text for k in [
-            "musik", "musik spielen", "musik abspielen", 
-            "play music", "music", "play song"
-        ]):
+        elif any(
+            k in cmd_text
+            for k in [
+                "musik",
+                "musik spielen",
+                "musik abspielen",
+                "play music",
+                "music",
+                "play song",
+            ]
+        ):
             if play_random_music():
                 found = True
 
@@ -1451,7 +2027,7 @@ def process_command(cmd_text):
                 rezept_data = get_rezept_zutaten(random_rezept, "1")
                 read_recipe_aloud(rezept_data)
                 found = True
-            
+
         elif "rezepte vorlesen" in cmd_text or "rezepte vortragen" in cmd_text:
             log("Rezeptauswahl per Sprache (nur vorlesen)")
             show_rezept_by_speech()
@@ -1462,9 +2038,7 @@ def process_command(cmd_text):
             show_rezept_by_speech()
             found = True
 
-        # Programme starten (zuerst Custom-Befehle, dann Standard-Befehle)
         else:
-            # Prüfe Custom-Befehle aus config.json
             config = load_config()
             custom_commands = config.get("custom_commands", {})
             for trigger, command in custom_commands.items():
@@ -1479,8 +2053,7 @@ def process_command(cmd_text):
                         speak(f"Fehler bei der Ausführung von {trigger}")
                         found = True
                         break
-            
-            # Falls kein Custom-Befehl gefunden, prüfe Standard-Befehle
+
             if not found:
                 for key, command in befehle.items():
                     if key in cmd_text:
@@ -1488,118 +2061,121 @@ def process_command(cmd_text):
                         start_program(command)
                         found = True
                         break
-    
+
     if not found:
         log(f"Kein definierter Befehl erkannt für: '{cmd_text}'")
 
-def voice_assistant_loop():
+
+# -------------------------------
+# Sprachassistent-Thread
+# -------------------------------
+def voice_assistant_loop() -> None:
     """Haupt-Loop des Sprachassistenten (läuft in eigenem Thread)."""
-    global model_en, rec_en, gemini_mode_active
-    
-    # Kurze Verzögerung um sicherzustellen, dass Tkinter initialisiert ist
-    time.sleep(2)
-    
+    global model_en, rec_en, llm_mode_active
+
+    for _ in range(20):
+        if shutdown_event.is_set():
+            return
+        time.sleep(0.1)
+
     try:
-        # Modell im Thread laden
         print("Lade Vosk-Modell...")
         model_en = load_model("model_en")
         print("Erstelle KaldiRecognizer...")
-        rec_en = vosk.KaldiRecognizer(model_en, 16000)
+        rec_en = vosk.KaldiRecognizer(model_en, 16000, build_wakeword_grammar())
         print("Vosk initialisiert erfolgreich")
     except Exception as e:
         print(f"Fehler beim Laden des Vosk-Modells: {e}")
         print("Der Sprachassistent läuft im DEBUG-Modus (nur Texteingabe).")
-        print(f"Setze DEBUG=True um Befehle über die Konsole einzugeben.")
         import traceback
+
         traceback.print_exc()
-        # Im Fehlerfall einfach im DEBUG-Modus weitermachen
         model_en = None
         rec_en = None
-    
-    print("Sprachassistent gestartet – sag 'Hey Computer'")
-    
-    while True:
+
+    active_wakewords = get_configured_wakewords()
+    print(f"Sprachassistent gestartet – Wakewords: {', '.join(active_wakewords)}")
+
+    while not shutdown_event.is_set():
         try:
             text = ""
-            
+
             if DEBUG:
-                # Debug-Modus: Texteingabe
                 try:
-                    prompt = "DEBUG (Gemini)> " if gemini_mode_active else "DEBUG > "
-                    text = input(prompt).strip().lower()
+                    prompt = "DEBUG (LLM)> " if llm_mode_active else "DEBUG > "
+                    line = read_stdin_line(prompt, timeout=0.5)
+                    if line is None:
+                        continue
+                    text = line.strip().lower()
                     if not text:
                         continue
                     log(f"DEBUG INPUT: {text}")
                 except EOFError:
-                    print("End of input detected")
+                    print("\nEnd of input detected.")
+                    shutdown_event.set()
                     break
                 except KeyboardInterrupt:
                     print("\nBeendet.")
+                    shutdown_event.set()
                     break
 
                 if text == "/test":
-                    if not DEBUG:
-                        log("Fehler: /test ist nur im DEBUG-Modus verfügbar!")
-                        continue
-                    # --- Log-Datei-Logik ---
                     log_filename_base = os.path.join(BASE_DIR, "test")
                     log_filename = f"{log_filename_base}.log"
                     counter = 1
                     while os.path.exists(log_filename):
                         log_filename = f"{log_filename_base}{counter}.log"
                         counter += 1
-                    
-                    print(f"Starte automatisierten Test. Ausgabe wird in '{os.path.basename(log_filename)}' gespeichert.")
-                    
+
+                    print(
+                        f"Starte automatisierten Test. Ausgabe wird in "
+                        f"'{os.path.basename(log_filename)}' gespeichert."
+                    )
+
                     original_stdout = sys.stdout
                     original_stderr = sys.stderr
-                    log_file_handle = open(log_filename, 'w', encoding='utf-8')
+                    log_file_handle = open(log_filename, "w", encoding="utf-8")
                     sys.stdout = log_file_handle
                     sys.stderr = log_file_handle
 
                     try:
-                        # --- Test-Logik ---
                         log("===== STARTE AUTOMATISIERTEN TEST =====")
-                        original_gemini_state = gemini_mode_active
-                        gemini_mode_active = False
+                        original_llm_state = llm_mode_active
+                        llm_mode_active = False
 
                         test_commands = [
                             "brave",
                             "musik",
                             "stopp",
-                            "gemini",
-                            "erzähle mir einen witz",
-                            "noch einen",
-                            "gemini ende",
+                            "ki",
+                            "erkläre kurz eine python liste",
+                            "ki ende",
                         ]
                         for cmd in test_commands:
+                            if shutdown_event.is_set():
+                                break
                             log(f"\n>>> TESTE BEFEHL: {cmd}")
                             process_command(cmd)
-                            time.sleep(3)
-                        
+                            time.sleep(2)
+
                         log("\n===== AUTOMATISIERTER TEST BEENDET =====")
-                        gemini_mode_active = original_gemini_state
-                    
+                        llm_mode_active = original_llm_state
                     finally:
                         sys.stdout = original_stdout
                         sys.stderr = original_stderr
                         log_file_handle.close()
-                        print(f"Test beendet. Log-Datei '{os.path.basename(log_filename)}' wurde erstellt.")
-
+                        print(
+                            f"Test beendet. Log-Datei "
+                            f"'{os.path.basename(log_filename)}' wurde erstellt."
+                        )
                     continue
 
                 elif text == "/config":
-                    if not DEBUG:
-                        log("Fehler: /config ist nur im DEBUG-Modus verfügbar!")
-                        continue
                     log("Öffne Konfigurationsfenster...")
-                    show_config_window()
+                    gui_queue.put(("open_config",))
                     continue
 
                 elif text == "/delete":
-                    if not DEBUG:
-                        log("Fehler: /delete ist nur im DEBUG-Modus verfügbar!")
-                        continue
                     log("===== LÖSCHE LOG-DATEIEN =====")
                     deleted_files = []
                     for f in os.listdir(BASE_DIR):
@@ -1609,29 +2185,30 @@ def voice_assistant_loop():
                                 deleted_files.append(f)
                             except Exception as e:
                                 log(f"Fehler beim Löschen von {f}: {e}")
-                    
-                    if os.path.exists(log_file):
+
+                    if os.path.exists(LOG_FILE):
                         try:
-                            os.remove(log_file)
-                            deleted_files.append(os.path.basename(log_file))
+                            os.remove(LOG_FILE)
+                            deleted_files.append(os.path.basename(LOG_FILE))
                         except Exception as e:
-                            log(f"Fehler beim Löschen von {os.path.basename(log_file)}: {e}")
-                    
+                            log(
+                                f"Fehler beim Löschen von "
+                                f"{os.path.basename(LOG_FILE)}: {e}"
+                            )
+
                     if deleted_files:
-                        msg = f"Folgende Log-Dateien wurden gelöscht: {', '.join(deleted_files)}"
-                        log(msg)
-                        speak(msg)
+                        msg = (
+                            f"Folgende Log-Dateien wurden gelöscht: "
+                            f"{', '.join(deleted_files)}"
+                        )
                     else:
                         msg = "Keine Log-Dateien zum Löschen gefunden."
-                        log(msg)
-                        speak(msg)
+                    log(msg)
+                    speak(msg)
                     log("===== LÖSCHEN BEENDET =====")
                     continue
 
                 elif text == "/help":
-                    if not DEBUG:
-                        log("Fehler: /help ist nur im DEBUG-Modus verfügbar!")
-                        continue
                     help_text = """
 ===== VERFÜGBARE BEFEHLE IM DEBUG-MODUS =====
 
@@ -1643,121 +2220,205 @@ def voice_assistant_loop():
 
 [MUSIK-BEFEHLE]
 musik          - Spielt zufällige Musik ab
-stopp/stop     - Stoppt Musik
+stopp/stop     - Stoppt Musik/TTS
 next/nächsten  - Nächstes Lied
 
 [REZEPT-BEFEHLE]
 rezepte        - Rezeptauswahl mit Menge und Vorlesen
 
-[GEMINI-BEFEHLE]
-gemini         - Aktiviert Gemini-Chat-Modus
-gemini ende    - Beendet Gemini-Chat-Modus
+[LLM-BEFEHLE]
+ki / ollama    - Aktiviert lokalen LLM-Chat-Modus
+ki ende        - Beendet lokalen LLM-Chat-Modus
 """
                     print(help_text)
                     log(help_text)
                     continue
-                
-                # Normalen Befehl verarbeiten
+
                 process_command(text)
+
             else:
-                # --- Wake Word Mode (Sprache) ---
-                if model_en is None:
-                    print("DEBUG: Spracherkennung nicht verfügbar. Aktiviere DEBUG-Modus für Texteingabe.")
+                if model_en is None or rec_en is None:
+                    print(
+                        "DEBUG: Spracherkennung nicht verfügbar. "
+                        "Aktiviere DEBUG-Modus für Texteingabe."
+                    )
                     time.sleep(1)
                     continue
-                
+
+                # Grammatik bei jedem Durchlauf frisch mit konfigurierten Wakewords abgleichen
+                rec_en = vosk.KaldiRecognizer(model_en, 16000, build_wakeword_grammar())
+                wakewords = get_configured_wakewords()
+
+                proc_listen: Optional[subprocess.Popen] = None
                 try:
-                    proc = subprocess.Popen(
-                        ["arecord", "-f", "S16_LE", "-r", "16000", "-c", "1", "-d", "1", "-q"],
+                    proc_listen = subprocess.Popen(
+                        [
+                            "arecord",
+                            "-f",
+                            "S16_LE",
+                            "-r",
+                            "16000",
+                            "-c",
+                            "1",
+                            "-d",
+                            "2",
+                            "-q",
+                        ],
                         stdout=subprocess.PIPE,
-                        stderr=subprocess.PIPE
+                        stderr=subprocess.DEVNULL,
                     )
-                    data = proc.stdout.read(16000 * 2)
+                    while not shutdown_event.is_set():
+                        chunk = (
+                            proc_listen.stdout.read(4096)
+                            if proc_listen.stdout
+                            else b""
+                        )
+                        if not chunk:
+                            break
+                        if rec_en.AcceptWaveform(chunk):
+                            recognized_chunk = (
+                                json.loads(rec_en.Result())
+                                .get("text", "")
+                                .lower()
+                                .strip()
+                            )
+                            if recognized_chunk and recognized_chunk != "[unk]":
+                                text = recognized_chunk
+                                log("EN: " + text)
+                                break
+
+                    if not text and not shutdown_event.is_set():
+                        final_chunk = (
+                            json.loads(rec_en.FinalResult())
+                            .get("text", "")
+                            .lower()
+                            .strip()
+                        )
+                        if final_chunk and final_chunk != "[unk]":
+                            text = final_chunk
+                            log("EN (Final): " + text)
                 except Exception as e:
                     log(f"Fehler bei Audioaufnahme: {e}")
                     continue
+                finally:
+                    stop_proc(proc_listen)
 
-                if rec_en.AcceptWaveform(data):
-                    text = json.loads(rec_en.Result()).get("text", "")
-                    if text:
-                        text = text.lower()
-                        log("EN: " + text)
+                if shutdown_event.is_set():
+                    break
 
-                # Stopp-Kommando kann jederzeit erkannt werden
                 if text and ("stopp" in text or "stop" in text):
-                    if stop_music():
-                        continue
+                    stop_media()
+                    stop_tts()
+                    continue
 
-                # Wenn Wake Word erkannt
-                if text and "hey computer" in text:
+                wakeword_hit = next((ww for ww in wakewords if ww in text), None)
+                if text and wakeword_hit:
                     cmd_text = ""
-                    log("Wake Word erkannt – warte auf Befehl...")
-                    
-                    # Sound abspielen
+                    log(f"Wake Word '{wakeword_hit}' erkannt – warte auf Befehl...")
+
                     sound_file = os.path.join(BASE_DIR, "1.wav")
                     if os.path.exists(sound_file):
                         try:
-                            playsound(sound_file)
+                            play_sound_file(sound_file)
                         except Exception as e:
                             log(f"Fehler beim Abspielen des Sounds: {e}")
 
-                    # Neuer Recognizer für Befehl
-                    rec_cmd = vosk.KaldiRecognizer(model_en, 16000)
-                    proc_cmd = subprocess.Popen(
-                        ["arecord", "-f", "S16_LE", "-r", "16000", "-c", "1", "-d", "10", "-q"],
-                        stdout=subprocess.PIPE
+                    rec_cmd = vosk.KaldiRecognizer(
+                        model_en, 16000, build_command_grammar()
                     )
-
+                    proc_cmd: Optional[subprocess.Popen] = None
                     try:
-                        while True:
-                            data = proc_cmd.stdout.read(4096)
-                            if len(data) == 0:
+                        proc_cmd = subprocess.Popen(
+                            [
+                                "arecord",
+                                "-f",
+                                "S16_LE",
+                                "-r",
+                                "16000",
+                                "-c",
+                                "1",
+                                "-d",
+                                "6",
+                                "-q",
+                            ],
+                            stdout=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL,
+                        )
+                        while not shutdown_event.is_set():
+                            chunk = (
+                                proc_cmd.stdout.read(4096)
+                                if proc_cmd.stdout
+                                else b""
+                            )
+                            if not chunk:
                                 break
-                            if rec_cmd.AcceptWaveform(data):
-                                cmd_text = json.loads(rec_cmd.Result()).get("text", "").lower().strip()
-                                log(f"Befehl erkannt: {cmd_text}")
-                                break
+                            if rec_cmd.AcceptWaveform(chunk):
+                                candidate = (
+                                    json.loads(rec_cmd.Result())
+                                    .get("text", "")
+                                    .lower()
+                                    .strip()
+                                )
+                                if candidate and candidate != "[unk]":
+                                    cmd_text = candidate
+                                    log(f"Befehl erkannt: {cmd_text}")
+                                    break
+
+                        if not cmd_text and not shutdown_event.is_set():
+                            final_cmd = (
+                                json.loads(rec_cmd.FinalResult())
+                                .get("text", "")
+                                .lower()
+                                .strip()
+                            )
+                            if final_cmd and final_cmd != "[unk]":
+                                cmd_text = final_cmd
+                                log(f"Befehl (Final): {cmd_text}")
+                            else:
+                                partial = (
+                                    json.loads(rec_cmd.PartialResult())
+                                    .get("partial", "")
+                                    .lower()
+                                    .strip()
+                                )
+                                if partial and partial != "[unk]":
+                                    cmd_text = partial
+                                    log(f"Befehl (Partial): {cmd_text}")
                     except Exception as e:
                         log(f"Fehler beim Befehl empfangen: {e}")
+                    finally:
+                        stop_proc(proc_cmd)
 
-                    # Fallback auf PartialResult
-                    if not cmd_text:
-                        partial = json.loads(rec_cmd.PartialResult()).get("text", "").lower().strip()
-                        if partial:
-                            cmd_text = partial
-                            log(f"Befehl (Partial): {cmd_text}")
+                    if not shutdown_event.is_set() and cmd_text:
+                        process_command(cmd_text)
 
-                    process_command(cmd_text)
-        
         except KeyboardInterrupt:
             print("\nSprachassistent beendet.")
+            shutdown_event.set()
             break
         except Exception as e:
             print(f"Fehler in voice_assistant_loop: {e}")
             time.sleep(1)
 
+
 # -------------------------------
 # Main-Thread: Tkinter GUI-Manager
 # -------------------------------
-def main():
+def main() -> None:
     """Main-Thread verwaltet Tkinter und verarbeitet GUI-Queue."""
-    global gui_response_queue
-    
     print("[MAIN] Initialisiere Tkinter...")
     try:
         root = tk.Tk()
-        root.withdraw()  # Verstecke Haupt-Fenster
-        root.protocol("WM_DELETE_WINDOW", lambda: None)  # Verhindere Schließen des Hauptfensters
+        root.withdraw()
+        root.protocol("WM_DELETE_WINDOW", lambda: None)
     except Exception as e:
         print(f"Fehler bei Tkinter-Initialisierung: {e}")
         return
-    
-    # Flag für Initial-Setup
+
     setup_done = False
     setup_scheduled = False
-    
-    def do_setup():
-        """Führt Setup durch, wenn nötig."""
+
+    def do_setup() -> None:
         nonlocal setup_done, setup_scheduled
         if not os.path.exists(CONFIG_FILE):
             print("[BOOT] config.json nicht gefunden - öffne Setup-Fenster...")
@@ -1766,84 +2427,82 @@ def main():
             except Exception as e:
                 print(f"Fehler im Setup-Fenster: {e}")
                 import traceback
+
                 traceback.print_exc()
-                # Erstelle Standard-Config
-                default_config = {
-                    "debug_mode": False,
-                    "tts_enabled": True,
-                    "logging_enabled": True,
-                    "music_paths": [DEFAULT_MUSIC_PATH],
-                    "custom_commands": {}
-                }
-                save_config(default_config)
+                save_config(get_default_config())
         setup_done = True
         setup_scheduled = False
-    
+
     print("[MAIN] Starte Sprachassistent-Thread...")
-    # Starte Sprachassistent in separatem Thread
     assistant_thread = threading.Thread(target=voice_assistant_loop, daemon=False)
     assistant_thread.start()
-    
+
     print("[MAIN] Starte GUI-Queue-Verarbeitung...")
-    # GUI-Queue verarbeiten
-    def process_gui_queue():
+
+    def process_gui_queue() -> None:
         nonlocal setup_done, setup_scheduled
+        if shutdown_event.is_set():
+            try:
+                root.quit()
+                root.destroy()
+            except Exception:
+                pass
+            return
+
         try:
-            # Führe Setup aus beim ersten Durchlauf (verzögert)
             if not setup_done and not setup_scheduled:
                 setup_scheduled = True
                 print("[MAIN] Plane Setup für 1000ms...")
-                root.after(1000, do_setup)  # Verzögere Setup um 1s nach Tkinter-Init
+                root.after(1000, do_setup)
+                root.after(100, process_gui_queue)
                 return
-            
+
             while not gui_queue.empty():
                 task = gui_queue.get_nowait()
-                
-                if task[0] == "show_rezept_selection":
-                    rezepte_list = task[1]
-                    window, result = show_rezept_selection_window(rezepte_list)
-                    gui_response_queue.put((window, result))
-                
-                elif task[0] == "show_menge":
-                    found_rezept = task[1]
-                    window, result = show_menge_window(found_rezept)
-                    gui_response_queue.put((window, result))
-                
-                elif task[0] == "show_rezept_result":
-                    rezept_name = task[1]
-                    result_text = task[2]
+                kind = task[0]
+
+                if kind == "show_rezept_result":
+                    _, rezept_name, result_text = task
                     show_rezept_result_window(rezept_name, result_text)
-                
-                elif task[0] == "close_window":
-                    window = task[1]
+
+                elif kind == "open_config":
+                    show_config_window()
+
+                elif kind == "close_window":
+                    _, window = task
                     try:
                         window.destroy()
-                    except:
+                    except Exception:
                         pass
-        
+
         except queue.Empty:
             pass
         except Exception as e:
             print(f"Fehler in process_gui_queue: {e}")
-        
-        # Wiederhole alle 100ms wenn Hauptfenster noch existiert
+
         try:
-            root.after(100, process_gui_queue)
-        except:
+            if not shutdown_event.is_set():
+                root.after(100, process_gui_queue)
+        except Exception:
             pass
-    
-    # Starte Queue-Verarbeitung
+
     root.after(100, process_gui_queue)
-    
+
     try:
-        # Tkinter Main-Loop
         root.mainloop()
     except KeyboardInterrupt:
         print("\nProgramm beendet.")
-    except Exception as e:
-        print(f"Fehler in main: {e}")
+    finally:
+        shutdown_event.set()
+        stop_tts()
+        stop_media()
+        if assistant_thread.is_alive():
+            assistant_thread.join(timeout=2)
+        try:
+            root.destroy()
+        except Exception:
+            pass
 
 
 if __name__ == "__main__":
     main()
-    
