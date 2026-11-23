@@ -117,7 +117,7 @@ def report_status(
     record_step: bool = True,
     write_log: bool = True,
 ) -> None:
-    """Aktualisiert die Status-GUI und schreibt optional ins Log."""
+    """Aktualisiert die HUD-Status-GUI und schreibt optional ins Log."""
     if write_log:
         log_msg = f"{badge}: {activity}" + (f" ({detail})" if detail else "")
         log(log_msg, enabled=LOGGING_ENABLED)
@@ -127,7 +127,7 @@ def report_status(
 
 
 def report_response(response_text: str) -> None:
-    """Zeigt die letzte Antwort/Ausgabe in der Status-GUI an."""
+    """Zeigt die letzte Antwort/Ausgabe im HUD-Panel an."""
     if response_text:
         gui_queue.put(("response_update", response_text))
 

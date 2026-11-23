@@ -42,7 +42,9 @@ class OllamaModule:
     def build_system_prompt(self, extra_prompt: Optional[str] = None) -> str:
         """Kombiniert Basis-Systemprompt mit den aktuellen Anweisungen aus agent.md."""
         parts: List[str] = []
-        base = (extra_prompt if extra_prompt is not None else self.base_system_prompt).strip()
+        base = (
+            extra_prompt if extra_prompt is not None else self.base_system_prompt
+        ).strip()
         if base:
             parts.append(base)
 

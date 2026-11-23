@@ -1,4 +1,5 @@
 import datetime
+import math
 import os
 import tkinter as tk
 from tkinter import filedialog, messagebox, simpledialog, ttk
@@ -32,6 +33,19 @@ from config_manager import (
 )
 from rezepte import format_rezept, get_rezept_zutaten, get_rezepte, ist_zahl
 
+HUD_BG = "#040812"
+HUD_PANEL = "#091324"
+HUD_PANEL_ALT = "#0d1b32"
+HUD_BORDER = "#163859"
+HUD_CYAN = "#00f0ff"
+HUD_CYAN_DIM = "#1b6b85"
+HUD_VIOLET = "#8b5cf6"
+HUD_GREEN = "#00f59b"
+HUD_AMBER = "#ffb703"
+HUD_RED = "#ff3b6b"
+HUD_TEXT = "#e6f6ff"
+HUD_MUTED = "#6f93ad"
+
 if HAS_CTK and ctk is not None:
     ctk.set_appearance_mode("dark")
     ctk.set_default_color_theme("blue")
@@ -39,8 +53,14 @@ if HAS_CTK and ctk is not None:
 
 def create_app_root() -> Any:
     if HAS_CTK and ctk is not None:
-        return ctk.CTk()
-    return tk.Tk()
+        root = ctk.CTk()
+    else:
+        root = tk.Tk()
+    try:
+        root.configure(bg=HUD_BG)
+    except Exception:
+        pass
+    return root
 
 
 def create_toplevel(
@@ -55,6 +75,10 @@ def create_toplevel(
     if geometry:
         win.geometry(geometry)
     try:
+        win.configure(bg=HUD_BG)
+    except Exception:
+        pass
+    try:
         win.attributes("-topmost", True)
     except Exception:
         pass
@@ -62,13 +86,21 @@ def create_toplevel(
 
 
 def make_frame(parent: Any, fg_color: Optional[str] = None) -> Any:
+    target_color = fg_color or HUD_PANEL
     if HAS_CTK and ctk is not None:
-        kwargs: Dict[str, Any] = {}
-        if fg_color is not None:
-            kwargs["fg_color"] = fg_color
-        return ctk.CTkFrame(parent, **kwargs)
-    bg = fg_color or "#ecf0f1"
-    return tk.Frame(parent, bg=bg)
+        return ctk.CTkFrame(
+            parent,
+            fg_color=target_color,
+            border_width=1,
+            border_color=HUD_BORDER,
+            corner_radius=10,
+        )
+    return tk.Frame(
+        parent,
+        bg=target_color,
+        highlightbackground=HUD_BORDER,
+        highlightthickness=1,
+    )
 
 
 def make_label(
@@ -77,22 +109,25 @@ def make_label(
     font_size: int = 12,
     bold: bool = False,
     text_color: Optional[str] = None,
+    bg_color: Optional[str] = None,
 ) -> Any:
     weight = "bold" if bold else "normal"
+    fg = text_color or HUD_TEXT
     if HAS_CTK and ctk is not None:
         kwargs: Dict[str, Any] = {
             "text": text,
-            "font": ctk.CTkFont(size=font_size, weight=weight),
+            "font": ctk.CTkFont(family="DejaVu Sans Mono", size=font_size, weight=weight),
+            "text_color": fg,
         }
-        if text_color:
-            kwargs["text_color"] = text_color
+        if bg_color is not None:
+            kwargs["fg_color"] = bg_color
         return ctk.CTkLabel(parent, **kwargs)
     return tk.Label(
         parent,
         text=text,
-        font=("Arial", font_size, "bold" if bold else "normal"),
-        bg="#ecf0f1",
-        fg=text_color or "#1e293b",
+        font=("DejaVu Sans Mono", font_size, "bold" if bold else "normal"),
+        bg=bg_color or HUD_PANEL,
+        fg=fg,
     )
 
 
@@ -105,33 +140,41 @@ def make_button(
     fg_color: Optional[str] = None,
     hover_color: Optional[str] = None,
     width: int = 0,
-    height: int = 32,
+    height: int = 34,
 ) -> Any:
     weight = "bold" if bold else "normal"
+    fill = fg_color or "#0a2540"
+    hover = hover_color or "#123a63"
     if HAS_CTK and ctk is not None:
         kwargs: Dict[str, Any] = {
             "text": text,
             "command": command,
-            "font": ctk.CTkFont(size=font_size, weight=weight),
+            "font": ctk.CTkFont(family="DejaVu Sans Mono", size=font_size, weight=weight),
             "height": height,
+            "fg_color": fill,
+            "hover_color": hover,
+            "border_width": 1,
+            "border_color": HUD_CYAN_DIM,
+            "text_color": HUD_TEXT,
+            "corner_radius": 8,
         }
         if width > 0:
             kwargs["width"] = width
-        if fg_color:
-            kwargs["fg_color"] = fg_color
-        if hover_color:
-            kwargs["hover_color"] = hover_color
         return ctk.CTkButton(parent, **kwargs)
 
     btn_kwargs: Dict[str, Any] = {
         "text": text,
         "command": command,
-        "font": ("Arial", font_size, "bold" if bold else "normal"),
-        "bg": fg_color or "#2563eb",
-        "fg": "white",
+        "font": ("DejaVu Sans Mono", font_size, "bold" if bold else "normal"),
+        "bg": fill,
+        "fg": HUD_TEXT,
+        "activebackground": hover,
+        "activeforeground": HUD_CYAN,
+        "highlightbackground": HUD_CYAN_DIM,
+        "relief": tk.FLAT,
     }
     if width > 0:
-        btn_kwargs["width"] = max(8, width // 8)
+        btn_kwargs["width"] = max(8, width // 9)
     return tk.Button(parent, **btn_kwargs)
 
 
@@ -142,7 +185,12 @@ def make_entry(
     placeholder: str = "",
 ) -> Any:
     if HAS_CTK and ctk is not None:
-        kwargs: Dict[str, Any] = {"width": width}
+        kwargs: Dict[str, Any] = {
+            "width": width,
+            "fg_color": HUD_PANEL_ALT,
+            "border_color": HUD_BORDER,
+            "text_color": HUD_TEXT,
+        }
         if textvariable is not None:
             kwargs["textvariable"] = textvariable
         if placeholder:
@@ -150,8 +198,12 @@ def make_entry(
         return ctk.CTkEntry(parent, **kwargs)
 
     kwargs_tk: Dict[str, Any] = {
-        "font": ("Courier", 11),
+        "font": ("DejaVu Sans Mono", 11),
         "width": max(15, width // 10),
+        "bg": HUD_PANEL_ALT,
+        "fg": HUD_TEXT,
+        "insertbackground": HUD_CYAN,
+        "relief": tk.FLAT,
     }
     if textvariable is not None:
         kwargs_tk["textvariable"] = textvariable
@@ -166,28 +218,61 @@ def make_checkbox(
             parent,
             text=text,
             variable=variable,
-            font=ctk.CTkFont(size=font_size),
+            font=ctk.CTkFont(family="DejaVu Sans Mono", size=font_size),
+            text_color=HUD_TEXT,
+            fg_color=HUD_CYAN,
+            hover_color=HUD_CYAN_DIM,
+            border_color=HUD_BORDER,
         )
     return tk.Checkbutton(
         parent,
         text=text,
         variable=variable,
-        font=("Arial", font_size),
-        bg="#ecf0f1",
-        activebackground="#ecf0f1",
+        font=("DejaVu Sans Mono", font_size),
+        bg=HUD_PANEL,
+        fg=HUD_TEXT,
+        selectcolor=HUD_PANEL_ALT,
+        activebackground=HUD_PANEL,
+        activeforeground=HUD_CYAN,
     )
 
 
 def make_tabview(parent: Any) -> Any:
     if HAS_CTK and ctk is not None:
-        return ctk.CTkTabview(parent)
+        return ctk.CTkTabview(
+            parent,
+            fg_color=HUD_PANEL,
+            border_width=1,
+            border_color=HUD_BORDER,
+            segmented_button_fg_color=HUD_PANEL_ALT,
+            segmented_button_selected_color="#0e3a5e",
+            segmented_button_selected_hover_color="#154d7a",
+            text_color=HUD_TEXT,
+        )
+    style = ttk.Style()
+    style.theme_use("default")
+    style.configure(
+        "TNotebook", background=HUD_BG, borderwidth=0, tabmargins=[2, 5, 2, 0]
+    )
+    style.configure(
+        "TNotebook.Tab",
+        background=HUD_PANEL_ALT,
+        foreground=HUD_MUTED,
+        padding=[12, 6],
+        font=("DejaVu Sans Mono", 10, "bold"),
+    )
+    style.map(
+        "TNotebook.Tab",
+        background=[("selected", "#0e3a5e")],
+        foreground=[("selected", HUD_CYAN)],
+    )
     return ttk.Notebook(parent)
 
 
 def add_tab(tabview: Any, name: str) -> Any:
     if HAS_CTK and ctk is not None and hasattr(tabview, "add"):
         return tabview.add(name)
-    frame = tk.Frame(tabview, bg="#ecf0f1")
+    frame = tk.Frame(tabview, bg=HUD_PANEL)
     tabview.add(frame, text=name)
     return frame
 
@@ -195,32 +280,34 @@ def add_tab(tabview: Any, name: str) -> Any:
 def make_listbox_with_scrollbar(
     parent: Any, height: int = 8
 ) -> tuple[Any, tk.Listbox]:
-    container = make_frame(parent)
-    container.pack(fill=tk.BOTH, expand=True, padx=15, pady=8)
+    container = make_frame(parent, fg_color=HUD_PANEL_ALT)
+    container.pack(fill=tk.BOTH, expand=True, padx=14, pady=8)
 
-    sb = tk.Scrollbar(container)
+    sb = tk.Scrollbar(container, bg=HUD_PANEL_ALT, troughcolor=HUD_BG)
     sb.pack(side=tk.RIGHT, fill=tk.Y)
 
     lb = tk.Listbox(
         container,
-        font=("Courier", 10),
+        font=("DejaVu Sans Mono", 10),
         yscrollcommand=sb.set,
-        bg="#1e293b" if HAS_CTK else "white",
-        fg="#f8fafc" if HAS_CTK else "#0f172a",
-        selectbackground="#2563eb",
-        selectforeground="white",
+        bg=HUD_BG,
+        fg=HUD_CYAN,
+        selectbackground="#0e3a5e",
+        selectforeground="#ffffff",
+        highlightthickness=0,
+        relief=tk.FLAT,
         height=height,
         selectmode=tk.SINGLE,
     )
-    lb.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+    lb.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=4, pady=4)
     sb.config(command=lb.yview)
     return container, lb
 
 
 class ActivityMonitorWindow:
-    """Moderne Status-Oberfläche (ohne Roh-Log), die den aktiven Arbeitszustand und Schritte zeigt."""
+    """Filmreife Sci-Fi-KI-HUD-Oberfläche mit animiertem Neural-/Audio-Visualizer und agent.md-Status."""
 
-    PHASES = ["Lauschen", "Verstehen", "Agent / Aktion", "Ausgabe"]
+    PHASES = ["LAUSCHEN", "VERSTEHEN", "AGENT / AKTION", "AUSGABE"]
 
     def __init__(
         self,
@@ -233,162 +320,333 @@ class ActivityMonitorWindow:
         self.on_open_rezepte = on_open_rezepte
         self.on_stop_all = on_stop_all
 
+        self._anim_phase = 0.0
+        self._wave_color = HUD_CYAN
+        self._pulse_speed = 1.0
+        self._active_phase_key = "LAUSCHEN"
+        self._anim_after_id: Optional[str] = None
+
         self.window = create_toplevel(
-            parent, title="Sprachassistent - Arbeitsstatus", geometry="820x560"
+            parent,
+            title="A.E.G.I.S. // NEURAL CORE INTERFACE",
+            geometry="920x640",
         )
         self.window.protocol("WM_DELETE_WINDOW", self._on_close)
 
-        # Kopfzeile mit Live-Indikator & Modus-Badge
-        top_bar = make_frame(self.window)
-        top_bar.pack(fill=tk.X, padx=16, pady=(16, 8))
+        # Oberste HUD-Leiste: Kernstatus, Agent-Profil & Modus-Anzeige
+        top_bar = make_frame(self.window, fg_color=HUD_PANEL)
+        top_bar.pack(fill=tk.X, padx=14, pady=(14, 8))
 
-        make_label(
+        self.core_indicator = make_label(
             top_bar,
-            text="● ARBEITET / AKTIV",
-            font_size=16,
+            text="◈ NEURAL CORE ONLINE",
+            font_size=14,
             bold=True,
-            text_color="#22c55e" if HAS_CTK else "#15803d",
-        ).pack(side=tk.LEFT)
+            text_color=HUD_GREEN,
+            bg_color=HUD_PANEL,
+        )
+        self.core_indicator.pack(side=tk.LEFT, padx=14, pady=10)
+
+        self.agent_badge = make_label(
+            top_bar,
+            text="AGENT.MD: AKTIV",
+            font_size=10,
+            bold=True,
+            text_color=HUD_VIOLET,
+            bg_color=HUD_PANEL_ALT,
+        )
+        self.agent_badge.pack(side=tk.LEFT, padx=8, pady=10)
 
         self.mode_badge = make_label(
             top_bar,
-            text="BEREIT",
+            text="[ BEREIT ]",
             font_size=12,
             bold=True,
-            text_color="#38bdf8" if HAS_CTK else "#0369a1",
+            text_color=HUD_CYAN,
+            bg_color=HUD_PANEL,
         )
-        self.mode_badge.pack(side=tk.RIGHT, padx=6)
+        self.mode_badge.pack(side=tk.RIGHT, padx=14, pady=10)
 
-        # Hauptkarte: Aktuelle Tätigkeit & Unterstatus
-        hero_card = make_frame(self.window)
-        hero_card.pack(fill=tk.X, padx=16, pady=6)
+        # Zentrales Sci-Fi-Visualizer- & Aktivitäts-Deck
+        hud_deck = make_frame(self.window, fg_color=HUD_PANEL)
+        hud_deck.pack(fill=tk.X, padx=14, pady=6)
+
+        deck_inner = tk.Frame(hud_deck, bg=HUD_PANEL)
+        deck_inner.pack(fill=tk.X, padx=12, pady=10)
+
+        # Animierter KI-Kern / Wellenform-Canvas
+        self.hud_canvas = tk.Canvas(
+            deck_inner,
+            width=260,
+            height=112,
+            bg=HUD_BG,
+            highlightbackground=HUD_BORDER,
+            highlightthickness=1,
+        )
+        self.hud_canvas.pack(side=tk.LEFT, padx=(0, 14))
+
+        status_col = tk.Frame(deck_inner, bg=HUD_PANEL)
+        status_col.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+
+        make_label(
+            status_col,
+            text="AKTUELLE DIREKTIVE / TÄTIGKEIT",
+            font_size=9,
+            bold=True,
+            text_color=HUD_MUTED,
+            bg_color=HUD_PANEL,
+        ).pack(anchor=tk.W, pady=(2, 2))
 
         self.current_task_label = make_label(
-            hero_card,
-            text="Initialisiere System und Agent-Regeln...",
-            font_size=15,
+            status_col,
+            text="Synchronisiere Neural-Kern und agent.md...",
+            font_size=14,
             bold=True,
+            text_color=HUD_CYAN,
+            bg_color=HUD_PANEL,
         )
-        self.current_task_label.pack(anchor=tk.W, padx=14, pady=(12, 4))
+        self.current_task_label.pack(anchor=tk.W, pady=(0, 6))
 
         self.substatus_label = make_label(
-            hero_card,
-            text="Bereit für Spracheingabe, Wakeword oder Debug-Befehle.",
-            font_size=11,
-            text_color="#94a3b8" if HAS_CTK else "#475569",
+            status_col,
+            text="Warte auf Wakeword, Spracheingabe oder Agent-Befehl.",
+            font_size=10,
+            text_color=HUD_TEXT,
+            bg_color=HUD_PANEL,
         )
-        self.substatus_label.pack(anchor=tk.W, padx=14, pady=(0, 12))
+        self.substatus_label.pack(anchor=tk.W)
 
-        # Phasen-Leiste (visueller Ablauf)
-        stepper_card = make_frame(self.window)
-        stepper_card.pack(fill=tk.X, padx=16, pady=6)
+        # Phasen-Pipeline (visueller Ablauf wie im Film-HUD)
+        stepper_card = make_frame(self.window, fg_color=HUD_PANEL)
+        stepper_card.pack(fill=tk.X, padx=14, pady=6)
 
         self.phase_labels: Dict[str, Any] = {}
         for idx, phase in enumerate(self.PHASES):
             lbl = make_label(
                 stepper_card,
-                text=f"○ {phase}",
-                font_size=11,
-                bold=False,
-                text_color="#64748b" if HAS_CTK else "#64748b",
+                text=f"◇ {phase}",
+                font_size=10,
+                bold=True,
+                text_color=HUD_MUTED,
+                bg_color=HUD_PANEL,
             )
             lbl.pack(
                 side=tk.LEFT,
-                padx=(14 if idx == 0 else 10, 10),
-                pady=10,
+                padx=(16 if idx == 0 else 12, 12),
+                pady=9,
             )
             self.phase_labels[phase] = lbl
 
-        # Info-Bereich: Letzte Antwort / Agent-Ergebnis + Aktivitätskarten
-        cards_row = make_frame(self.window)
-        cards_row.pack(fill=tk.BOTH, expand=True, padx=16, pady=6)
+        # Split-Ansicht: Linkes Antwort-Display + Rechtes Schritt-Telemetrie-Deck
+        split_row = tk.Frame(self.window, bg=HUD_BG)
+        split_row.pack(fill=tk.BOTH, expand=True, padx=14, pady=6)
 
-        left_panel = make_frame(cards_row)
-        left_panel.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(0, 6))
+        left_card = make_frame(split_row, fg_color=HUD_PANEL)
+        left_card.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(0, 6))
 
         make_label(
-            left_panel,
-            text="Letzte Antwort / Agent-Ausgabe",
-            font_size=12,
+            left_card,
+            text="▸ KI-ANTWORT / AGENT-AUSGABE",
+            font_size=11,
             bold=True,
-        ).pack(anchor=tk.W, padx=12, pady=(10, 4))
+            text_color=HUD_CYAN,
+            bg_color=HUD_PANEL,
+        ).pack(anchor=tk.W, padx=14, pady=(10, 6))
 
         if HAS_CTK and ctk is not None:
-            self.response_box = ctk.CTkTextbox(left_panel, font=("Arial", 12))
-            self.response_box.pack(fill=tk.BOTH, expand=True, padx=12, pady=(0, 12))
+            self.response_box = ctk.CTkTextbox(
+                left_card,
+                font=ctk.CTkFont(family="DejaVu Sans Mono", size=12),
+                fg_color=HUD_BG,
+                text_color=HUD_TEXT,
+                border_width=1,
+                border_color=HUD_BORDER,
+            )
+            self.response_box.pack(fill=tk.BOTH, expand=True, padx=14, pady=(0, 14))
             self.response_box.insert(
-                "1.0", "Noch keine Antwort vom AI-Agenten oder Assistenten vorhanden."
+                "1.0",
+                "// SYSTEM BEREIT\n// Kein aktiver Output. Sage Wakeword oder aktiviere den AI-Agenten ('ki').",
             )
             self.response_box.configure(state="disabled")
         else:
             self.response_box = tk.Text(
-                left_panel, font=("Arial", 11), wrap=tk.WORD
+                left_card,
+                font=("DejaVu Sans Mono", 11),
+                wrap=tk.WORD,
+                bg=HUD_BG,
+                fg=HUD_TEXT,
+                relief=tk.FLAT,
             )
-            self.response_box.pack(fill=tk.BOTH, expand=True, padx=12, pady=(0, 12))
+            self.response_box.pack(fill=tk.BOTH, expand=True, padx=14, pady=(0, 14))
             self.response_box.insert(
                 tk.END,
-                "Noch keine Antwort vom AI-Agenten oder Assistenten vorhanden.",
+                "// SYSTEM BEREIT\n// Kein aktiver Output. Sage Wakeword oder aktiviere den AI-Agenten ('ki').",
             )
             self.response_box.config(state=tk.DISABLED)
 
-        right_panel = make_frame(cards_row)
-        right_panel.pack(side=tk.RIGHT, fill=tk.BOTH, expand=True, padx=(6, 0))
+        right_card = make_frame(split_row, fg_color=HUD_PANEL)
+        right_card.pack(side=tk.RIGHT, fill=tk.BOTH, expand=True, padx=(6, 0))
 
         make_label(
-            right_panel,
-            text="Letzte Schritte",
-            font_size=12,
+            right_card,
+            text="▸ AKTIONS-SEQUENZ",
+            font_size=11,
             bold=True,
-        ).pack(anchor=tk.W, padx=12, pady=(10, 4))
+            text_color=HUD_CYAN,
+            bg_color=HUD_PANEL,
+        ).pack(anchor=tk.W, padx=14, pady=(10, 4))
 
-        _, self.steps_listbox = make_listbox_with_scrollbar(right_panel, height=6)
+        _, self.steps_listbox = make_listbox_with_scrollbar(right_card, height=7)
 
-        # Steuerleiste
-        bottom_bar = make_frame(self.window)
-        bottom_bar.pack(fill=tk.X, padx=16, pady=(6, 16))
+        # Untere Steuerkonsole
+        bottom_bar = make_frame(self.window, fg_color=HUD_PANEL)
+        bottom_bar.pack(fill=tk.X, padx=14, pady=(6, 14))
 
         make_button(
             bottom_bar,
-            text="⚙️ Konfiguration & agent.md",
+            text="⚙ KONFIG & AGENT.MD",
             command=self.on_open_config,
-            fg_color="#2563eb",
-            hover_color="#1d4ed8",
-            width=205,
-        ).pack(side=tk.LEFT, padx=4)
+            fg_color="#092b4a",
+            hover_color="#114370",
+            width=195,
+        ).pack(side=tk.LEFT, padx=(12, 6), pady=10)
 
         make_button(
             bottom_bar,
-            text="📖 Rezepte",
+            text="◈ REZEPTE",
             command=self.on_open_rezepte,
-            fg_color="#0284c7",
-            hover_color="#0369a1",
-            width=120,
-        ).pack(side=tk.LEFT, padx=4)
-
-        make_button(
-            bottom_bar,
-            text="⏹ Stopp",
-            command=self.on_stop_all,
-            fg_color="#dc2626",
-            hover_color="#b91c1c",
-            width=110,
-        ).pack(side=tk.LEFT, padx=4)
-
-        make_button(
-            bottom_bar,
-            text="Schritte leeren",
-            command=self.clear_steps,
-            fg_color="#475569",
-            hover_color="#334155",
+            fg_color="#092b4a",
+            hover_color="#114370",
             width=125,
-        ).pack(side=tk.RIGHT, padx=4)
+        ).pack(side=tk.LEFT, padx=6, pady=10)
 
+        make_button(
+            bottom_bar,
+            text="■ STOPP",
+            command=self.on_stop_all,
+            fg_color="#3b0d1b",
+            hover_color="#5e1229",
+            width=110,
+        ).pack(side=tk.LEFT, padx=6, pady=10)
+
+        make_button(
+            bottom_bar,
+            text="SEQUENZ LEEREN",
+            command=self.clear_steps,
+            fg_color=HUD_PANEL_ALT,
+            hover_color="#162b4a",
+            width=145,
+        ).pack(side=tk.RIGHT, padx=(6, 12), pady=10)
+
+        self.refresh_agent_badge()
         self.set_state(
             badge="BEREIT",
-            activity="System gestartet",
-            detail="Aktivitätsmonitor bereit.",
+            activity="Neural-Kern initialisiert",
+            detail="HUD aktiv – warte auf Eingabe.",
             phase="Lauschen",
         )
+        self._animate_hud()
+
+    def refresh_agent_badge(self) -> None:
+        exists = os.path.exists(AGENT_FILE)
+        label = "AGENT.MD: GELADEN" if exists else "AGENT.MD: NEU ERSTELLT"
+        color = HUD_GREEN if exists else HUD_AMBER
+        try:
+            self.agent_badge.configure(text=label, text_color=color)
+        except Exception:
+            pass
+
+    def _animate_hud(self) -> None:
+        if shutdown_event.is_set():
+            return
+        try:
+            if self.window.winfo_exists():
+                self._anim_phase += 0.16 * self._pulse_speed
+                self._draw_visualizer()
+                self._anim_after_id = self.window.after(45, self._animate_hud)
+        except Exception:
+            pass
+
+    def _draw_visualizer(self) -> None:
+        c = self.hud_canvas
+        c.delete("all")
+        w = 260
+        h = 112
+        mid_y = h // 2
+
+        # Subtiles Raster
+        for gx in range(0, w + 1, 26):
+            c.create_line(gx, 0, gx, h, fill="#081629", width=1)
+        for gy in range(0, h + 1, 22):
+            c.create_line(0, gy, w, gy, fill="#081629", width=1)
+
+        # Linker Puls-Ring (KI-Kern)
+        cx, cy = 48, mid_y
+        radius = 18 + 5 * math.sin(self._anim_phase * 1.4)
+        c.create_oval(
+            cx - radius - 6,
+            cy - radius - 6,
+            cx + radius + 6,
+            cy + radius + 6,
+            outline="#103654",
+            width=1,
+        )
+        c.create_oval(
+            cx - radius,
+            cy - radius,
+            cx + radius,
+            cy + radius,
+            outline=self._wave_color,
+            width=2,
+        )
+        c.create_oval(
+            cx - 5,
+            cy - 5,
+            cx + 5,
+            cy + 5,
+            fill=self._wave_color,
+            outline="",
+        )
+
+        # Rechte Mehrfach-Wellenform (Stimme / Verarbeitung)
+        start_x = 84
+        end_x = w - 12
+        amp_scale = 24 if self._active_phase_key in ("AGENT / AKTION", "AUSGABE") else 14
+
+        points_primary: List[float] = []
+        points_secondary: List[float] = []
+        for x in range(start_x, end_x + 1, 4):
+            rel = (x - start_x) / max(1, (end_x - start_x))
+            envelope = math.sin(rel * math.pi)
+            y1 = (
+                mid_y
+                + envelope
+                * amp_scale
+                * math.sin(rel * 10.0 - self._anim_phase * 2.2)
+            )
+            y2 = (
+                mid_y
+                + envelope
+                * (amp_scale * 0.65)
+                * math.cos(rel * 14.0 + self._anim_phase * 1.7)
+            )
+            points_primary.extend([float(x), float(y1)])
+            points_secondary.extend([float(x), float(y2)])
+
+        if len(points_secondary) >= 4:
+            c.create_line(
+                points_secondary,
+                fill=HUD_VIOLET,
+                width=1,
+                smooth=True,
+            )
+        if len(points_primary) >= 4:
+            c.create_line(
+                points_primary,
+                fill=self._wave_color,
+                width=2,
+                smooth=True,
+            )
 
     def _on_close(self) -> None:
         try:
@@ -398,25 +656,44 @@ class ActivityMonitorWindow:
 
     def show(self) -> None:
         try:
+            self.refresh_agent_badge()
             self.window.deiconify()
             self.window.lift()
             self.window.attributes("-topmost", True)
         except Exception:
             pass
 
+    def _normalize_phase(self, phase: Optional[str]) -> Optional[str]:
+        if not phase:
+            return None
+        upper = phase.strip().upper()
+        mapping = {
+            "LAUSCHEN": "LAUSCHEN",
+            "VERSTEHEN": "VERSTEHEN",
+            "AGENT / AKTION": "AGENT / AKTION",
+            "AKTION": "AGENT / AKTION",
+            "AUSGABE": "AUSGABE",
+        }
+        return mapping.get(upper)
+
     def _highlight_phase(self, active_phase: str) -> None:
+        self._active_phase_key = active_phase
+        phase_colors = {
+            "LAUSCHEN": (HUD_CYAN, 1.0),
+            "VERSTEHEN": (HUD_AMBER, 1.5),
+            "AGENT / AKTION": (HUD_VIOLET, 2.2),
+            "AUSGABE": (HUD_GREEN, 1.6),
+        }
+        accent, speed = phase_colors.get(active_phase, (HUD_CYAN, 1.0))
+        self._wave_color = accent
+        self._pulse_speed = speed
+
         for phase, lbl in self.phase_labels.items():
             is_active = phase == active_phase
-            color = (
-                ("#38bdf8" if HAS_CTK else "#0369a1")
-                if is_active
-                else ("#64748b" if HAS_CTK else "#64748b")
-            )
-            prefix = "● " if is_active else "○ "
             try:
                 lbl.configure(
-                    text=f"{prefix}{phase}",
-                    text_color=color,
+                    text=f"{'◆' if is_active else '◇'} {phase}",
+                    text_color=accent if is_active else HUD_MUTED,
                 )
             except Exception:
                 pass
@@ -430,15 +707,17 @@ class ActivityMonitorWindow:
         record_step: bool = True,
     ) -> None:
         try:
-            self.mode_badge.configure(text=badge.upper())
+            self.refresh_agent_badge()
+            self.mode_badge.configure(text=f"[ {badge.upper()} ]")
             self.current_task_label.configure(text=activity)
             if detail:
                 self.substatus_label.configure(text=detail)
-            if phase and phase in self.phase_labels:
-                self._highlight_phase(phase)
+            norm_phase = self._normalize_phase(phase)
+            if norm_phase and norm_phase in self.phase_labels:
+                self._highlight_phase(norm_phase)
             if record_step:
                 ts = datetime.datetime.now().strftime("%H:%M:%S")
-                entry = f"[{ts}] {badge}: {activity}"
+                entry = f"[{ts}] {badge.upper()} :: {activity}"
                 self.steps_listbox.insert(0, entry)
                 if self.steps_listbox.size() > 30:
                     self.steps_listbox.delete(30, tk.END)
@@ -479,6 +758,7 @@ def build_wakeword_manager_tab(
         text="Wakewords verwalten (z. B. 'hey computer'):",
         font_size=14,
         bold=True,
+        text_color=HUD_CYAN,
     ).pack(anchor=tk.W, padx=15, pady=(12, 4))
 
     _, ww_listbox = make_listbox_with_scrollbar(parent, height=8)
@@ -486,7 +766,7 @@ def build_wakeword_manager_tab(
     def refresh_listbox() -> None:
         ww_listbox.delete(0, tk.END)
         for ww in wakewords:
-            ww_listbox.insert(tk.END, f"🗣️ '{ww}'")
+            ww_listbox.insert(tk.END, f"◈ '{ww}'")
 
     refresh_listbox()
 
@@ -545,8 +825,8 @@ def build_wakeword_manager_tab(
             text="✓ Speichern",
             command=save_ww,
             bold=True,
-            fg_color="#16a34a",
-            hover_color="#15803d",
+            fg_color="#093b2a",
+            hover_color="#0e573e",
             width=180,
         ).pack(pady=14)
 
@@ -649,8 +929,8 @@ def build_wakeword_manager_tab(
         btn_row,
         text="➕ Erstellen",
         command=lambda: open_ww_dialog(None),
-        fg_color="#16a34a",
-        hover_color="#15803d",
+        fg_color="#093b2a",
+        hover_color="#0e573e",
         width=110,
     ).pack(side=tk.LEFT, padx=4)
 
@@ -658,8 +938,8 @@ def build_wakeword_manager_tab(
         btn_row,
         text="✏️ Bearbeiten",
         command=edit_ww,
-        fg_color="#d97706",
-        hover_color="#b45309",
+        fg_color="#3b2c09",
+        hover_color="#5c440e",
         width=110,
     ).pack(side=tk.LEFT, padx=4)
 
@@ -667,8 +947,8 @@ def build_wakeword_manager_tab(
         btn_row,
         text="➖ Löschen",
         command=delete_ww,
-        fg_color="#dc2626",
-        hover_color="#b91c1c",
+        fg_color="#3b0d1b",
+        hover_color="#5e1229",
         width=100,
     ).pack(side=tk.LEFT, padx=4)
 
@@ -676,8 +956,8 @@ def build_wakeword_manager_tab(
         btn_row,
         text="📥 Importieren",
         command=import_ww,
-        fg_color="#2563eb",
-        hover_color="#1d4ed8",
+        fg_color="#092b4a",
+        hover_color="#114370",
         width=115,
     ).pack(side=tk.LEFT, padx=4)
 
@@ -686,8 +966,8 @@ def build_wakeword_manager_tab(
             btn_row,
             text="📤 Exportieren",
             command=export_ww,
-            fg_color="#7c3aed",
-            hover_color="#6d28d9",
+            fg_color="#28164d",
+            hover_color="#3d2275",
             width=115,
         ).pack(side=tk.LEFT, padx=4)
 
@@ -697,20 +977,24 @@ def show_config_window(on_saved: Optional[Callable[[], None]] = None) -> None:
     config = load_config()
     logging_flag = bool(config.get("logging_enabled", True))
     window = create_toplevel(
-        title="Sprachassistent - Konfiguration", geometry="880x720"
+        title="A.E.G.I.S. // KONFIGURATION & AGENT.MD", geometry="880x720"
     )
 
     header_frame = make_frame(window)
     header_frame.pack(fill=tk.X, side=tk.TOP, padx=12, pady=(12, 4))
-    make_label(header_frame, text="⚙️  Konfiguration", font_size=18, bold=True).pack(
-        pady=10
-    )
+    make_label(
+        header_frame,
+        text="◈ SYSTEM-KONFIGURATION",
+        font_size=17,
+        bold=True,
+        text_color=HUD_CYAN,
+    ).pack(pady=10)
 
     tabview = make_tabview(window)
     tabview.pack(fill=tk.BOTH, expand=True, padx=12, pady=8)
 
     # TAB 1: Allgemein
-    tab1 = add_tab(tabview, "📋 Allgemein")
+    tab1 = add_tab(tabview, "Allgemein")
     debug_var = tk.BooleanVar(value=bool(config.get("debug_mode", False)))
     make_checkbox(
         tab1,
@@ -732,9 +1016,9 @@ def show_config_window(on_saved: Optional[Callable[[], None]] = None) -> None:
         variable=logging_var,
     ).pack(anchor=tk.W, padx=15, pady=8)
 
-    make_label(tab1, text="Ollama-Modell:", font_size=12, bold=True).pack(
-        anchor=tk.W, padx=15, pady=(14, 4)
-    )
+    make_label(
+        tab1, text="Ollama-Modell:", font_size=12, bold=True, text_color=HUD_CYAN
+    ).pack(anchor=tk.W, padx=15, pady=(14, 4))
     ollama_model_var = tk.StringVar(
         value=config.get("ollama_model", DEFAULT_OLLAMA_MODEL)
     )
@@ -745,9 +1029,9 @@ def show_config_window(on_saved: Optional[Callable[[], None]] = None) -> None:
         placeholder=DEFAULT_OLLAMA_MODEL,
     ).pack(anchor=tk.W, padx=15, pady=(0, 8))
 
-    make_label(tab1, text="Ollama-Host:", font_size=12, bold=True).pack(
-        anchor=tk.W, padx=15, pady=(6, 4)
-    )
+    make_label(
+        tab1, text="Ollama-Host:", font_size=12, bold=True, text_color=HUD_CYAN
+    ).pack(anchor=tk.W, padx=15, pady=(6, 4))
     ollama_host_var = tk.StringVar(
         value=config.get("ollama_host", DEFAULT_OLLAMA_HOST)
     )
@@ -759,25 +1043,39 @@ def show_config_window(on_saved: Optional[Callable[[], None]] = None) -> None:
     ).pack(anchor=tk.W, padx=15, pady=(0, 8))
 
     # TAB 2: AI-Agent (agent.md)
-    tab_agent = add_tab(tabview, "🤖 AI-Agent (agent.md)")
+    tab_agent = add_tab(tabview, "AI-Agent (agent.md)")
     make_label(
         tab_agent,
         text=f"Verhaltensanweisungen für den AI-Agenten ({os.path.basename(AGENT_FILE)}):",
-        font_size=14,
+        font_size=13,
         bold=True,
+        text_color=HUD_CYAN,
     ).pack(anchor=tk.W, padx=15, pady=(12, 4))
 
     make_label(
         tab_agent,
         text="Diese Regeln werden bei jeder Anfrage an das Modell als System-Anweisung mitgegeben.",
-        font_size=11,
-        text_color="#94a3b8" if HAS_CTK else "#475569",
+        font_size=10,
+        text_color=HUD_MUTED,
     ).pack(anchor=tk.W, padx=15, pady=(0, 6))
 
     if HAS_CTK and ctk is not None:
-        agent_editor = ctk.CTkTextbox(tab_agent, font=("Courier", 11))
+        agent_editor = ctk.CTkTextbox(
+            tab_agent,
+            font=ctk.CTkFont(family="DejaVu Sans Mono", size=11),
+            fg_color=HUD_BG,
+            text_color=HUD_TEXT,
+            border_width=1,
+            border_color=HUD_BORDER,
+        )
     else:
-        agent_editor = tk.Text(tab_agent, font=("Courier", 11), wrap=tk.WORD)
+        agent_editor = tk.Text(
+            tab_agent,
+            font=("DejaVu Sans Mono", 11),
+            wrap=tk.WORD,
+            bg=HUD_BG,
+            fg=HUD_TEXT,
+        )
     agent_editor.pack(fill=tk.BOTH, expand=True, padx=15, pady=6)
 
     def load_editor_from_disk() -> None:
@@ -819,30 +1117,34 @@ def show_config_window(on_saved: Optional[Callable[[], None]] = None) -> None:
         agent_btn_row,
         text="💾 agent.md speichern",
         command=save_agent_only,
-        fg_color="#16a34a",
-        hover_color="#15803d",
-        width=180,
+        fg_color="#093b2a",
+        hover_color="#0e573e",
+        width=185,
     ).pack(side=tk.LEFT, padx=4)
 
     make_button(
         agent_btn_row,
         text="🔄 Neu laden",
         command=load_editor_from_disk,
-        fg_color="#2563eb",
-        hover_color="#1d4ed8",
+        fg_color="#092b4a",
+        hover_color="#114370",
         width=130,
     ).pack(side=tk.LEFT, padx=4)
 
     # TAB 3: Musik-Pfade
-    tab2 = add_tab(tabview, "🎵 Musik-Pfade")
+    tab2 = add_tab(tabview, "Musik-Pfade")
     make_label(
-        tab2, text="Verwalte deine Musik-Ordner:", font_size=14, bold=True
+        tab2,
+        text="Verwalte deine Musik-Ordner:",
+        font_size=13,
+        bold=True,
+        text_color=HUD_CYAN,
     ).pack(anchor=tk.W, padx=15, pady=(12, 4))
 
     _, paths_listbox = make_listbox_with_scrollbar(tab2, height=8)
     music_paths = list(config.get("music_paths", [DEFAULT_MUSIC_PATH]))
     for path in music_paths:
-        paths_listbox.insert(tk.END, f"📁 {path}")
+        paths_listbox.insert(tk.END, f"▸ {path}")
 
     def add_path() -> None:
         folder = filedialog.askdirectory(title="Musikordner auswählen", parent=window)
@@ -850,7 +1152,7 @@ def show_config_window(on_saved: Optional[Callable[[], None]] = None) -> None:
             expanded = os.path.abspath(os.path.expanduser(folder))
             if expanded not in music_paths:
                 music_paths.append(expanded)
-                paths_listbox.insert(tk.END, f"📁 {expanded}")
+                paths_listbox.insert(tk.END, f"▸ {expanded}")
                 log(f"Pfad hinzugefügt: {expanded}", enabled=logging_flag)
 
     def remove_path() -> None:
@@ -867,26 +1169,27 @@ def show_config_window(on_saved: Optional[Callable[[], None]] = None) -> None:
         path_btn_frame,
         text="➕ Pfad hinzufügen",
         command=add_path,
-        fg_color="#16a34a",
-        hover_color="#15803d",
-        width=150,
+        fg_color="#093b2a",
+        hover_color="#0e573e",
+        width=155,
     ).pack(side=tk.LEFT, padx=4)
     make_button(
         path_btn_frame,
         text="➖ Pfad löschen",
         command=remove_path,
-        fg_color="#dc2626",
-        hover_color="#b91c1c",
+        fg_color="#3b0d1b",
+        hover_color="#5e1229",
         width=140,
     ).pack(side=tk.LEFT, padx=4)
 
     # TAB 4: Triggerwörter
-    tab3 = add_tab(tabview, "⚡ Triggerwörter")
+    tab3 = add_tab(tabview, "Triggerwörter")
     make_label(
         tab3,
         text="Eigene Triggerwörter und Befehle verwalten:",
-        font_size=14,
+        font_size=13,
         bold=True,
+        text_color=HUD_CYAN,
     ).pack(anchor=tk.W, padx=15, pady=(12, 4))
 
     _, cmd_listbox = make_listbox_with_scrollbar(tab3, height=8)
@@ -897,7 +1200,7 @@ def show_config_window(on_saved: Optional[Callable[[], None]] = None) -> None:
     def update_cmd_listbox() -> None:
         cmd_listbox.delete(0, tk.END)
         for trigger, command in custom_commands.items():
-            cmd_listbox.insert(tk.END, f"🎯 '{trigger}' → {command}")
+            cmd_listbox.insert(tk.END, f"▸ '{trigger}' => {command}")
 
     update_cmd_listbox()
 
@@ -959,8 +1262,8 @@ def show_config_window(on_saved: Optional[Callable[[], None]] = None) -> None:
             text="✓ Speichern",
             command=save_trigger_item,
             bold=True,
-            fg_color="#16a34a",
-            hover_color="#15803d",
+            fg_color="#093b2a",
+            hover_color="#0e573e",
             width=180,
         ).pack(pady=14)
 
@@ -1077,45 +1380,45 @@ def show_config_window(on_saved: Optional[Callable[[], None]] = None) -> None:
         cmd_btn_frame,
         text="➕ Hinzufügen",
         command=lambda: open_trigger_editor(None),
-        fg_color="#2563eb",
-        hover_color="#1d4ed8",
+        fg_color="#092b4a",
+        hover_color="#114370",
         width=125,
     ).pack(side=tk.LEFT, padx=3)
     make_button(
         cmd_btn_frame,
         text="✏️ Bearbeiten",
         command=edit_custom_command,
-        fg_color="#d97706",
-        hover_color="#b45309",
+        fg_color="#3b2c09",
+        hover_color="#5c440e",
         width=115,
     ).pack(side=tk.LEFT, padx=3)
     make_button(
         cmd_btn_frame,
         text="➖ Löschen",
         command=remove_custom_command,
-        fg_color="#dc2626",
-        hover_color="#b91c1c",
+        fg_color="#3b0d1b",
+        hover_color="#5e1229",
         width=105,
     ).pack(side=tk.LEFT, padx=3)
     make_button(
         cmd_btn_frame,
         text="📥 Importieren",
         command=import_triggers,
-        fg_color="#0284c7",
-        hover_color="#0369a1",
+        fg_color="#092b4a",
+        hover_color="#114370",
         width=115,
     ).pack(side=tk.LEFT, padx=3)
     make_button(
         cmd_btn_frame,
         text="📤 Exportieren",
         command=export_triggers,
-        fg_color="#7c3aed",
-        hover_color="#6d28d9",
+        fg_color="#28164d",
+        hover_color="#3d2275",
         width=115,
     ).pack(side=tk.LEFT, padx=3)
 
     # TAB 5: Wakewords
-    tab4 = add_tab(tabview, "🗣️ Wakewords")
+    tab4 = add_tab(tabview, "Wakewords")
     wakewords_list = normalize_wakewords(config.get("wakewords"))
     build_wakeword_manager_tab(
         parent=tab4,
@@ -1158,11 +1461,11 @@ def show_config_window(on_saved: Optional[Callable[[], None]] = None) -> None:
         footer_frame,
         text="💾 Alles speichern",
         command=save_settings,
-        font_size=13,
+        font_size=12,
         bold=True,
-        fg_color="#16a34a",
-        hover_color="#15803d",
-        width=210,
+        fg_color="#093b2a",
+        hover_color="#0e573e",
+        width=215,
         height=38,
     ).pack(pady=8)
 
@@ -1175,7 +1478,7 @@ def show_initial_setup_window(on_saved: Optional[Callable[[], None]] = None) -> 
 
     try:
         window = create_toplevel(
-            title="Sprachassistent - Erster Setup", geometry="820x620"
+            title="A.E.G.I.S. // ERSTER SETUP", geometry="820x620"
         )
     except Exception as e:
         print(f"Fehler beim Erstellen des Setup-Fensters: {e}")
@@ -1185,19 +1488,23 @@ def show_initial_setup_window(on_saved: Optional[Callable[[], None]] = None) -> 
     header_frame = make_frame(window)
     header_frame.pack(fill=tk.X, side=tk.TOP, padx=12, pady=(12, 4))
     make_label(
-        header_frame, text="🚀 Willkommen! Erster Setup", font_size=18, bold=True
+        header_frame,
+        text="◈ INITIALISIERUNG // ERSTER SETUP",
+        font_size=17,
+        bold=True,
+        text_color=HUD_CYAN,
     ).pack(pady=8)
 
     make_label(
         window,
         text="Konfiguriere die Grundeinstellungen für deinen Sprachassistenten.",
-        font_size=12,
+        font_size=11,
     ).pack(pady=(2, 8))
 
     tabview = make_tabview(window)
     tabview.pack(fill=tk.BOTH, expand=True, padx=12, pady=8)
 
-    tab1 = add_tab(tabview, "⚙️ Einstellungen")
+    tab1 = add_tab(tabview, "Einstellungen")
     tts_var = tk.BooleanVar(value=bool(config.get("tts_enabled", True)))
     make_checkbox(
         tab1, text="Text-to-Speech aktivieren (Sprachausgabe)", variable=tts_var
@@ -1210,9 +1517,9 @@ def show_initial_setup_window(on_saved: Optional[Callable[[], None]] = None) -> 
         variable=logging_var,
     ).pack(anchor=tk.W, padx=15, pady=8)
 
-    make_label(tab1, text="Ollama-Modell:", font_size=12, bold=True).pack(
-        anchor=tk.W, padx=15, pady=(14, 4)
-    )
+    make_label(
+        tab1, text="Ollama-Modell:", font_size=12, bold=True, text_color=HUD_CYAN
+    ).pack(anchor=tk.W, padx=15, pady=(14, 4))
     ollama_model_var = tk.StringVar(
         value=config.get("ollama_model", DEFAULT_OLLAMA_MODEL)
     )
@@ -1223,15 +1530,19 @@ def show_initial_setup_window(on_saved: Optional[Callable[[], None]] = None) -> 
         placeholder=DEFAULT_OLLAMA_MODEL,
     ).pack(anchor=tk.W, padx=15, pady=(0, 8))
 
-    tab2 = add_tab(tabview, "🎵 Musik-Pfade")
+    tab2 = add_tab(tabview, "Musik-Pfade")
     make_label(
-        tab2, text="Verwalte deine Musik-Ordner:", font_size=14, bold=True
+        tab2,
+        text="Verwalte deine Musik-Ordner:",
+        font_size=13,
+        bold=True,
+        text_color=HUD_CYAN,
     ).pack(anchor=tk.W, padx=15, pady=(12, 4))
 
     _, paths_listbox = make_listbox_with_scrollbar(tab2, height=7)
     music_paths = list(config.get("music_paths", [DEFAULT_MUSIC_PATH]))
     for path in music_paths:
-        paths_listbox.insert(tk.END, f"📁 {path}")
+        paths_listbox.insert(tk.END, f"▸ {path}")
 
     def add_path() -> None:
         folder = filedialog.askdirectory(title="Musikordner auswählen", parent=window)
@@ -1239,7 +1550,7 @@ def show_initial_setup_window(on_saved: Optional[Callable[[], None]] = None) -> 
             expanded = os.path.abspath(os.path.expanduser(folder))
             if expanded not in music_paths:
                 music_paths.append(expanded)
-                paths_listbox.insert(tk.END, f"📁 {expanded}")
+                paths_listbox.insert(tk.END, f"▸ {expanded}")
                 log(f"Pfad hinzugefügt: {expanded}", enabled=logging_flag)
 
     def remove_path() -> None:
@@ -1256,20 +1567,20 @@ def show_initial_setup_window(on_saved: Optional[Callable[[], None]] = None) -> 
         path_btn_frame,
         text="➕ Pfad hinzufügen",
         command=add_path,
-        fg_color="#16a34a",
-        hover_color="#15803d",
-        width=150,
+        fg_color="#093b2a",
+        hover_color="#0e573e",
+        width=155,
     ).pack(side=tk.LEFT, padx=4)
     make_button(
         path_btn_frame,
         text="➖ Pfad löschen",
         command=remove_path,
-        fg_color="#dc2626",
-        hover_color="#b91c1c",
+        fg_color="#3b0d1b",
+        hover_color="#5e1229",
         width=140,
     ).pack(side=tk.LEFT, padx=4)
 
-    tab3 = add_tab(tabview, "🗣️ Wakewords")
+    tab3 = add_tab(tabview, "Wakewords")
     setup_wakewords = normalize_wakewords(config.get("wakewords"))
     build_wakeword_manager_tab(
         parent=tab3,
@@ -1313,10 +1624,10 @@ def show_initial_setup_window(on_saved: Optional[Callable[[], None]] = None) -> 
         footer_frame,
         text="💾 Setup abschließen",
         command=save_settings,
-        font_size=13,
+        font_size=12,
         bold=True,
-        fg_color="#16a34a",
-        hover_color="#15803d",
+        fg_color="#093b2a",
+        hover_color="#0e573e",
         width=220,
         height=38,
     ).pack(pady=8)
@@ -1327,9 +1638,13 @@ def show_rezepte_gui(logging_enabled: bool = True) -> bool:
     rezepte_list = get_rezepte()
     root_win = create_toplevel(title="Rezeptauswahl", geometry="420x340")
 
-    make_label(root_win, text="Wähle ein Rezept:", font_size=14, bold=True).pack(
-        pady=10
-    )
+    make_label(
+        root_win,
+        text="Wähle ein Rezept:",
+        font_size=13,
+        bold=True,
+        text_color=HUD_CYAN,
+    ).pack(pady=10)
 
     _, listbox = make_listbox_with_scrollbar(root_win, height=6)
     for rezept in rezepte_list:
@@ -1363,13 +1678,22 @@ def show_rezepte_gui(logging_enabled: bool = True) -> bool:
                     result_window = create_toplevel(title=rezept, geometry="620x520")
 
                     if HAS_CTK and ctk is not None:
-                        textbox = ctk.CTkTextbox(result_window, font=("Courier", 11))
+                        textbox = ctk.CTkTextbox(
+                            result_window,
+                            font=ctk.CTkFont(family="DejaVu Sans Mono", size=11),
+                            fg_color=HUD_BG,
+                            text_color=HUD_TEXT,
+                        )
                         textbox.pack(fill=tk.BOTH, expand=True, padx=12, pady=12)
                         textbox.insert("1.0", result_text)
                         textbox.configure(state="disabled")
                     else:
                         text_widget = tk.Text(
-                            result_window, font=("Courier", 10), wrap=tk.WORD
+                            result_window,
+                            font=("DejaVu Sans Mono", 10),
+                            wrap=tk.WORD,
+                            bg=HUD_BG,
+                            fg=HUD_TEXT,
                         )
                         text_widget.pack(fill=tk.BOTH, expand=True, padx=10, pady=10)
                         text_widget.insert(tk.END, result_text)
@@ -1394,8 +1718,8 @@ def show_rezepte_gui(logging_enabled: bool = True) -> bool:
         root_win,
         text="Rezept anzeigen",
         command=on_select,
-        fg_color="#2563eb",
-        hover_color="#1d4ed8",
+        fg_color="#092b4a",
+        hover_color="#114370",
         width=180,
     ).pack(pady=10)
 
@@ -1415,12 +1739,23 @@ def show_rezept_result_window(
         pass
 
     if HAS_CTK and ctk is not None:
-        textbox = ctk.CTkTextbox(window, font=("Courier", 12))
+        textbox = ctk.CTkTextbox(
+            window,
+            font=ctk.CTkFont(family="DejaVu Sans Mono", size=12),
+            fg_color=HUD_BG,
+            text_color=HUD_TEXT,
+        )
         textbox.pack(fill=tk.BOTH, expand=True, padx=12, pady=12)
         textbox.insert("1.0", result_text)
         textbox.configure(state="disabled")
     else:
-        text_widget = tk.Text(window, font=("Courier", 12), wrap=tk.WORD)
+        text_widget = tk.Text(
+            window,
+            font=("DejaVu Sans Mono", 12),
+            wrap=tk.WORD,
+            bg=HUD_BG,
+            fg=HUD_TEXT,
+        )
         text_widget.pack(fill=tk.BOTH, expand=True, padx=10, pady=10)
         text_widget.insert(tk.END, result_text)
         text_widget.config(state=tk.DISABLED)
@@ -1429,10 +1764,10 @@ def show_rezept_result_window(
         window,
         text="Klick zum Schließen",
         command=window.destroy,
-        font_size=13,
+        font_size=12,
         bold=True,
-        fg_color="#dc2626",
-        hover_color="#b91c1c",
+        fg_color="#3b0d1b",
+        hover_color="#5e1229",
         height=40,
     ).pack(fill=tk.X, padx=12, pady=12)
 
