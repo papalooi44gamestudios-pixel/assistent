@@ -18,6 +18,7 @@ from config_manager import (
     DEFAULT_MUSIC_PATH,
     DEFAULT_OLLAMA_HOST,
     DEFAULT_OLLAMA_MODEL,
+    DEFAULT_PIPER_MODEL,
     export_custom_commands_to_file,
     export_wakewords_to_file,
     get_default_config,
@@ -30,6 +31,7 @@ from config_manager import (
     normalize_wakewords,
     save_agent_instructions,
     save_config,
+    shutdown_event,
 )
 from rezepte import format_rezept, get_rezept_zutaten, get_rezepte, ist_zahl
 
@@ -333,7 +335,6 @@ class ActivityMonitorWindow:
         )
         self.window.protocol("WM_DELETE_WINDOW", self._on_close)
 
-        # Oberste HUD-Leiste: Kernstatus, Agent-Profil & Modus-Anzeige
         top_bar = make_frame(self.window, fg_color=HUD_PANEL)
         top_bar.pack(fill=tk.X, padx=14, pady=(14, 8))
 
@@ -367,14 +368,12 @@ class ActivityMonitorWindow:
         )
         self.mode_badge.pack(side=tk.RIGHT, padx=14, pady=10)
 
-        # Zentrales Sci-Fi-Visualizer- & Aktivitäts-Deck
         hud_deck = make_frame(self.window, fg_color=HUD_PANEL)
         hud_deck.pack(fill=tk.X, padx=14, pady=6)
 
         deck_inner = tk.Frame(hud_deck, bg=HUD_PANEL)
         deck_inner.pack(fill=tk.X, padx=12, pady=10)
 
-        # Animierter KI-Kern / Wellenform-Canvas
         self.hud_canvas = tk.Canvas(
             deck_inner,
             width=260,
@@ -416,7 +415,6 @@ class ActivityMonitorWindow:
         )
         self.substatus_label.pack(anchor=tk.W)
 
-        # Phasen-Pipeline (visueller Ablauf wie im Film-HUD)
         stepper_card = make_frame(self.window, fg_color=HUD_PANEL)
         stepper_card.pack(fill=tk.X, padx=14, pady=6)
 
@@ -437,7 +435,6 @@ class ActivityMonitorWindow:
             )
             self.phase_labels[phase] = lbl
 
-        # Split-Ansicht: Linkes Antwort-Display + Rechtes Schritt-Telemetrie-Deck
         split_row = tk.Frame(self.window, bg=HUD_BG)
         split_row.pack(fill=tk.BOTH, expand=True, padx=14, pady=6)
 
@@ -498,7 +495,6 @@ class ActivityMonitorWindow:
 
         _, self.steps_listbox = make_listbox_with_scrollbar(right_card, height=7)
 
-        # Untere Steuerkonsole
         bottom_bar = make_frame(self.window, fg_color=HUD_PANEL)
         bottom_bar.pack(fill=tk.X, padx=14, pady=(6, 14))
 
@@ -574,13 +570,11 @@ class ActivityMonitorWindow:
         h = 112
         mid_y = h // 2
 
-        # Subtiles Raster
         for gx in range(0, w + 1, 26):
             c.create_line(gx, 0, gx, h, fill="#081629", width=1)
         for gy in range(0, h + 1, 22):
             c.create_line(0, gy, w, gy, fill="#081629", width=1)
 
-        # Linker Puls-Ring (KI-Kern)
         cx, cy = 48, mid_y
         radius = 18 + 5 * math.sin(self._anim_phase * 1.4)
         c.create_oval(
@@ -608,7 +602,6 @@ class ActivityMonitorWindow:
             outline="",
         )
 
-        # Rechte Mehrfach-Wellenform (Stimme / Verarbeitung)
         start_x = 84
         end_x = w - 12
         amp_scale = 24 if self._active_phase_key in ("AGENT / AKTION", "AUSGABE") else 14
@@ -973,11 +966,11 @@ def build_wakeword_manager_tab(
 
 
 def show_config_window(on_saved: Optional[Callable[[], None]] = None) -> None:
-    """Öffnet ein GUI-Fenster zur Konfiguration mit Tabs (inkl. agent.md)."""
+    """Öffnet ein GUI-Fenster zur Konfiguration mit Tabs (inkl. agent.md & Piper)."""
     config = load_config()
     logging_flag = bool(config.get("logging_enabled", True))
     window = create_toplevel(
-        title="A.E.G.I.S. // KONFIGURATION & AGENT.MD", geometry="880x720"
+        title="A.E.G.I.S. // KONFIGURATION & AGENT.MD", geometry="880x740"
     )
 
     header_frame = make_frame(window)
@@ -993,7 +986,6 @@ def show_config_window(on_saved: Optional[Callable[[], None]] = None) -> None:
     tabview = make_tabview(window)
     tabview.pack(fill=tk.BOTH, expand=True, padx=12, pady=8)
 
-    # TAB 1: Allgemein
     tab1 = add_tab(tabview, "Allgemein")
     debug_var = tk.BooleanVar(value=bool(config.get("debug_mode", False)))
     make_checkbox(
@@ -1005,7 +997,7 @@ def show_config_window(on_saved: Optional[Callable[[], None]] = None) -> None:
     tts_var = tk.BooleanVar(value=bool(config.get("tts_enabled", True)))
     make_checkbox(
         tab1,
-        text="Text-to-Speech aktivieren (Sprachausgabe)",
+        text="Piper Text-to-Speech aktivieren (Sprachausgabe)",
         variable=tts_var,
     ).pack(anchor=tk.W, padx=15, pady=8)
 
@@ -1017,8 +1009,41 @@ def show_config_window(on_saved: Optional[Callable[[], None]] = None) -> None:
     ).pack(anchor=tk.W, padx=15, pady=8)
 
     make_label(
+        tab1, text="Piper Sprachmodell (.onnx):", font_size=12, bold=True, text_color=HUD_CYAN
+    ).pack(anchor=tk.W, padx=15, pady=(12, 4))
+    piper_model_var = tk.StringVar(
+        value=config.get("piper_model", DEFAULT_PIPER_MODEL)
+    )
+    piper_row = make_frame(tab1, fg_color=HUD_PANEL_ALT)
+    piper_row.pack(fill=tk.X, padx=15, pady=(0, 8))
+    make_entry(
+        piper_row,
+        textvariable=piper_model_var,
+        width=480,
+        placeholder=DEFAULT_PIPER_MODEL,
+    ).pack(side=tk.LEFT, padx=8, pady=8)
+
+    def choose_piper_model() -> None:
+        selected = filedialog.askopenfilename(
+            title="Piper .onnx Modell auswählen",
+            parent=window,
+            filetypes=[("ONNX-Modell", "*.onnx"), ("Alle Dateien", "*.*")],
+        )
+        if selected:
+            piper_model_var.set(selected)
+
+    make_button(
+        piper_row,
+        text="📂 Datei",
+        command=choose_piper_model,
+        fg_color="#092b4a",
+        hover_color="#114370",
+        width=95,
+    ).pack(side=tk.LEFT, padx=(0, 8), pady=8)
+
+    make_label(
         tab1, text="Ollama-Modell:", font_size=12, bold=True, text_color=HUD_CYAN
-    ).pack(anchor=tk.W, padx=15, pady=(14, 4))
+    ).pack(anchor=tk.W, padx=15, pady=(8, 4))
     ollama_model_var = tk.StringVar(
         value=config.get("ollama_model", DEFAULT_OLLAMA_MODEL)
     )
@@ -1042,7 +1067,6 @@ def show_config_window(on_saved: Optional[Callable[[], None]] = None) -> None:
         placeholder=DEFAULT_OLLAMA_HOST,
     ).pack(anchor=tk.W, padx=15, pady=(0, 8))
 
-    # TAB 2: AI-Agent (agent.md)
     tab_agent = add_tab(tabview, "AI-Agent (agent.md)")
     make_label(
         tab_agent,
@@ -1131,7 +1155,6 @@ def show_config_window(on_saved: Optional[Callable[[], None]] = None) -> None:
         width=130,
     ).pack(side=tk.LEFT, padx=4)
 
-    # TAB 3: Musik-Pfade
     tab2 = add_tab(tabview, "Musik-Pfade")
     make_label(
         tab2,
@@ -1182,7 +1205,6 @@ def show_config_window(on_saved: Optional[Callable[[], None]] = None) -> None:
         width=140,
     ).pack(side=tk.LEFT, padx=4)
 
-    # TAB 4: Triggerwörter
     tab3 = add_tab(tabview, "Triggerwörter")
     make_label(
         tab3,
@@ -1417,7 +1439,6 @@ def show_config_window(on_saved: Optional[Callable[[], None]] = None) -> None:
         width=115,
     ).pack(side=tk.LEFT, padx=3)
 
-    # TAB 5: Wakewords
     tab4 = add_tab(tabview, "Wakewords")
     wakewords_list = normalize_wakewords(config.get("wakewords"))
     build_wakeword_manager_tab(
@@ -1436,6 +1457,7 @@ def show_config_window(on_saved: Optional[Callable[[], None]] = None) -> None:
             "debug_mode": bool(debug_var.get()),
             "tts_enabled": bool(tts_var.get()),
             "logging_enabled": bool(logging_var.get()),
+            "piper_model": piper_model_var.get().strip() or DEFAULT_PIPER_MODEL,
             "ollama_model": ollama_model_var.get().strip() or DEFAULT_OLLAMA_MODEL,
             "ollama_host": ollama_host_var.get().strip() or DEFAULT_OLLAMA_HOST,
             "agent_file": os.path.basename(AGENT_FILE),
@@ -1507,7 +1529,7 @@ def show_initial_setup_window(on_saved: Optional[Callable[[], None]] = None) -> 
     tab1 = add_tab(tabview, "Einstellungen")
     tts_var = tk.BooleanVar(value=bool(config.get("tts_enabled", True)))
     make_checkbox(
-        tab1, text="Text-to-Speech aktivieren (Sprachausgabe)", variable=tts_var
+        tab1, text="Piper Text-to-Speech aktivieren (Sprachausgabe)", variable=tts_var
     ).pack(anchor=tk.W, padx=15, pady=(14, 8))
 
     logging_var = tk.BooleanVar(value=logging_flag)
@@ -1518,8 +1540,21 @@ def show_initial_setup_window(on_saved: Optional[Callable[[], None]] = None) -> 
     ).pack(anchor=tk.W, padx=15, pady=8)
 
     make_label(
+        tab1, text="Piper Sprachmodell (.onnx):", font_size=12, bold=True, text_color=HUD_CYAN
+    ).pack(anchor=tk.W, padx=15, pady=(10, 4))
+    piper_model_var = tk.StringVar(
+        value=config.get("piper_model", DEFAULT_PIPER_MODEL)
+    )
+    make_entry(
+        tab1,
+        textvariable=piper_model_var,
+        width=480,
+        placeholder=DEFAULT_PIPER_MODEL,
+    ).pack(anchor=tk.W, padx=15, pady=(0, 8))
+
+    make_label(
         tab1, text="Ollama-Modell:", font_size=12, bold=True, text_color=HUD_CYAN
-    ).pack(anchor=tk.W, padx=15, pady=(14, 4))
+    ).pack(anchor=tk.W, padx=15, pady=(10, 4))
     ollama_model_var = tk.StringVar(
         value=config.get("ollama_model", DEFAULT_OLLAMA_MODEL)
     )
@@ -1597,6 +1632,7 @@ def show_initial_setup_window(on_saved: Optional[Callable[[], None]] = None) -> 
             "debug_mode": False,
             "tts_enabled": bool(tts_var.get()),
             "logging_enabled": bool(logging_var.get()),
+            "piper_model": piper_model_var.get().strip() or DEFAULT_PIPER_MODEL,
             "ollama_model": ollama_model_var.get().strip() or DEFAULT_OLLAMA_MODEL,
             "ollama_host": config.get("ollama_host", DEFAULT_OLLAMA_HOST),
             "agent_file": os.path.basename(AGENT_FILE),

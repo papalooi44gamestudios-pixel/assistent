@@ -1,256 +1,340 @@
+import glob
 import os
 import random
 import shutil
 import subprocess
+import tempfile
 import threading
 import time
-from typing import Callable, List, Optional
-
-from gtts import gTTS
+import wave
+from typing import Any, Callable, List, Optional
 
 from config_manager import (
-    BASE_DIR,
     DEFAULT_MUSIC_PATH,
+    DEFAULT_PIPER_MODEL,
     FALLBACK_MUSIC_PATH,
     PODCAST_DIR,
+    load_config,
     log,
     shutdown_event,
     stop_proc,
 )
 
-tts_stop = threading.Event()
-tts_thread: Optional[threading.Thread] = None
-_tts_lock = threading.Lock()
-_active_tts_proc: Optional[subprocess.Popen] = None
+try:
+    from piper import PiperVoice  # type: ignore[import-not-found]
 
-current_music_proc: Optional[subprocess.Popen] = None
-current_playback_type: Optional[str] = None  # 'music' oder 'podcast'
+    HAS_PIPER_PYTHON = True
+except ImportError:
+    PiperVoice = None  # type: ignore[assignment]
+    HAS_PIPER_PYTHON = False
+
+try:
+    import pyttsx3  # type: ignore[import-not-found]
+
+    HAS_PYTTSX3 = True
+except ImportError:
+    pyttsx3 = None  # type: ignore[assignment]
+    HAS_PYTTSX3 = False
+
+tts_lock = threading.Lock()
+current_tts_proc: Optional[subprocess.Popen] = None
+current_media_proc: Optional[subprocess.Popen] = None
+current_playback_type: Optional[str] = None
+
+_cached_voice_model_path: Optional[str] = None
+_cached_voice: Any = None
 
 
-def _set_active_tts_proc(proc: Optional[subprocess.Popen]) -> None:
-    global _active_tts_proc
-    with _tts_lock:
-        _active_tts_proc = proc
+def _resolve_piper_model_path() -> str:
+    """Ermittelt den konfigurierten Piper-.onnx-Modellpfad."""
+    try:
+        cfg = load_config()
+        model_path = (
+            os.environ.get("PIPER_MODEL")
+            or cfg.get("piper_model")
+            or DEFAULT_PIPER_MODEL
+        )
+        return os.path.abspath(os.path.expanduser(str(model_path)))
+    except Exception:
+        return os.path.abspath(os.path.expanduser(DEFAULT_PIPER_MODEL))
 
 
-def _terminate_active_tts_proc() -> None:
-    with _tts_lock:
-        proc = _active_tts_proc
-    stop_proc(proc)
-
-
-def start_audio_process(file_path: str) -> Optional[subprocess.Popen]:
-    """Startet einen nicht-blockierenden Audio-Player-Prozess (mpv, ffplay oder aplay)."""
-    if not file_path or not os.path.exists(file_path):
+def _get_python_piper_voice(model_path: str) -> Any:
+    """Lädt und cached ein PiperVoice-Objekt falls piper-tts installiert ist."""
+    global _cached_voice_model_path, _cached_voice
+    if not HAS_PIPER_PYTHON or PiperVoice is None:
+        return None
+    if not model_path or not os.path.exists(model_path):
+        return None
+    if _cached_voice is not None and _cached_voice_model_path == model_path:
+        return _cached_voice
+    try:
+        _cached_voice = PiperVoice.load(model_path)
+        _cached_voice_model_path = model_path
+        return _cached_voice
+    except Exception:
         return None
 
-    mpv_path = shutil.which("mpv")
-    if mpv_path:
-        return subprocess.Popen(
-            [mpv_path, "--no-video", "--quiet", file_path],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
 
-    ffplay_path = shutil.which("ffplay")
-    if ffplay_path:
-        return subprocess.Popen(
-            [ffplay_path, "-nodisp", "-autoexit", "-loglevel", "quiet", file_path],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
+def _play_wav_with_player(wav_path: str, logging_enabled: bool = True) -> bool:
+    """Spielt eine WAV-Datei über aplay, paplay oder ffplay ab."""
+    global current_tts_proc
+    player_cmd: Optional[List[str]] = None
+    if shutil.which("aplay"):
+        player_cmd = ["aplay", "-q", wav_path]
+    elif shutil.which("paplay"):
+        player_cmd = ["paplay", wav_path]
+    elif shutil.which("ffplay"):
+        player_cmd = ["ffplay", "-nodisp", "-autoexit", "-loglevel", "quiet", wav_path]
 
-    aplay_path = shutil.which("aplay")
-    if aplay_path and file_path.lower().endswith(".wav"):
-        return subprocess.Popen(
-            [aplay_path, "-q", file_path],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
+    if not player_cmd:
+        log("Kein WAV-Player (aplay/paplay/ffplay) gefunden.", enabled=logging_enabled)
+        return False
 
-    raise RuntimeError(
-        "Kein geeigneter Audio-Player gefunden (mpv oder ffplay installieren; für .wav auch aplay)."
+    proc = subprocess.Popen(
+        player_cmd,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
     )
-
-
-def play_sound_file(
-    file_path: str,
-    stop_event: Optional[threading.Event] = None,
-    track_tts: bool = False,
-) -> bool:
-    """Spielt eine Audio-Datei ab und lässt sich über stop_event oder shutdown_event abbrechen."""
-    proc: Optional[subprocess.Popen] = None
+    current_tts_proc = proc
     try:
-        proc = start_audio_process(file_path)
-        if proc is None:
-            return False
-        if track_tts:
-            _set_active_tts_proc(proc)
-
         while proc.poll() is None:
-            if shutdown_event.is_set() or (
-                stop_event is not None and stop_event.is_set()
-            ):
+            if shutdown_event.is_set():
+                stop_proc(proc)
+                break
+            time.sleep(0.05)
+    finally:
+        if current_tts_proc is proc:
+            current_tts_proc = None
+    return True
+
+
+def _synthesize_with_piper(
+    text: str, model_path: str, wav_path: str, logging_enabled: bool = True
+) -> bool:
+    """Erzeugt eine WAV-Datei mit Piper (Python-API oder piper CLI)."""
+    voice = _get_python_piper_voice(model_path)
+    if voice is not None:
+        try:
+            with wave.open(wav_path, "wb") as wav_file:
+                voice.synthesize(text, wav_file)
+            return os.path.exists(wav_path) and os.path.getsize(wav_path) > 44
+        except Exception as e:
+            log(f"Piper Python-Synthese fehlgeschlagen: {e}", enabled=logging_enabled)
+
+    piper_bin = shutil.which("piper")
+    if piper_bin and os.path.exists(model_path):
+        try:
+            proc = subprocess.Popen(
+                [piper_bin, "--model", model_path, "--output_file", wav_path],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            try:
+                proc.communicate(input=text.encode("utf-8"), timeout=20)
+            except subprocess.TimeoutExpired:
                 stop_proc(proc)
                 return False
-            time.sleep(0.05)
+            return proc.returncode == 0 and os.path.exists(wav_path)
+        except Exception as e:
+            log(f"Piper CLI fehlgeschlagen: {e}", enabled=logging_enabled)
 
-        return proc.returncode == 0
-    finally:
-        if track_tts:
-            _set_active_tts_proc(None)
-        stop_proc(proc)
+    return False
 
 
 def speak(
     text: str, tts_enabled: bool = True, logging_enabled: bool = True
 ) -> None:
-    """Wandelt Text in Sprache um und spielt sie ab (kann mit 'stopp' unterbrochen werden)."""
-    global tts_thread
-    if not text or not tts_enabled or shutdown_event.is_set():
+    """Spricht Text über Piper aus (mit lokalem Fallback falls Piper nicht verfügbar ist)."""
+    global current_tts_proc
+
+    if not tts_enabled:
+        log("TTS ist deaktiviert, überspringe Sprachausgabe.", enabled=logging_enabled)
         return
 
-    if tts_thread and tts_thread.is_alive():
-        tts_thread.join(timeout=30)
+    if not text or not str(text).strip():
+        return
 
-    def play_audio() -> None:
-        temp_file = os.path.join(BASE_DIR, "response.mp3")
+    clean_text = str(text).strip()
+    if shutdown_event.is_set():
+        return
+
+    with tts_lock:
+        if shutdown_event.is_set():
+            return
+
+        model_path = _resolve_piper_model_path()
+        tmp_wav: Optional[str] = None
         try:
-            log(f"Spreche: {text}", enabled=logging_enabled)
-            tts = gTTS(text=text, lang="de")
-            tts.save(temp_file)
+            fd, tmp_wav = tempfile.mkstemp(prefix="piper_tts_", suffix=".wav")
+            os.close(fd)
 
-            if not tts_stop.is_set() and not shutdown_event.is_set():
-                play_sound_file(temp_file, stop_event=tts_stop, track_tts=True)
+            if _synthesize_with_piper(
+                clean_text, model_path, tmp_wav, logging_enabled=logging_enabled
+            ):
+                _play_wav_with_player(tmp_wav, logging_enabled=logging_enabled)
+                return
+
+            log(
+                f"Piper-Modell '{model_path}' nicht gefunden oder Piper nicht installiert – nutze Fallback.",
+                enabled=logging_enabled,
+            )
+            if HAS_PYTTSX3 and pyttsx3 is not None:
+                engine = pyttsx3.init()
+                engine.say(clean_text)
+                engine.runAndWait()
+            elif shutil.which("espeak-ng"):
+                subprocess.run(
+                    ["espeak-ng", "-v", "de", clean_text],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+            elif shutil.which("espeak"):
+                subprocess.run(
+                    ["espeak", "-v", "de", clean_text],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
         except Exception as e:
-            log(f"Fehler bei der Sprachausgabe: {e}", enabled=logging_enabled)
+            log(f"Fehler bei Piper-TTS: {e}", enabled=logging_enabled)
         finally:
-            try:
-                if os.path.exists(temp_file):
-                    os.remove(temp_file)
-            except Exception:
-                pass
-
-    tts_thread = threading.Thread(target=play_audio, daemon=True)
-    tts_thread.start()
-    while tts_thread.is_alive() and not shutdown_event.is_set():
-        tts_thread.join(timeout=0.2)
+            current_tts_proc = None
+            if tmp_wav and os.path.exists(tmp_wav):
+                try:
+                    os.remove(tmp_wav)
+                except Exception:
+                    pass
 
 
 def stop_tts(logging_enabled: bool = True) -> None:
-    """Stoppt die aktuelle TTS-Wiedergabe sofort."""
-    global tts_thread
-    tts_stop.set()
-    _terminate_active_tts_proc()
-    log("TTS gestoppt", enabled=logging_enabled)
-    if tts_thread and tts_thread.is_alive():
-        tts_thread.join(timeout=1)
-    tts_stop.clear()
+    """Stoppt laufende TTS-Wiedergabe sauber."""
+    global current_tts_proc
+    if current_tts_proc is not None:
+        stop_proc(current_tts_proc)
+        current_tts_proc = None
+        log("TTS gestoppt.", enabled=logging_enabled)
 
 
-def get_configured_music_paths(
-    config_provider: Callable[[], dict],
-) -> List[str]:
-    """Liest die Musikpfade aus der Konfiguration mit sinnvollem Fallback."""
-    config = config_provider()
-    raw_paths = config.get("music_paths") or [DEFAULT_MUSIC_PATH]
-    paths: List[str] = []
-
-    for p in raw_paths:
-        if not isinstance(p, str) or not p.strip():
-            continue
-        expanded = os.path.expanduser(p.strip())
-        if expanded not in paths:
-            paths.append(expanded)
-
-    if not paths:
-        paths.append(DEFAULT_MUSIC_PATH)
-
-    if DEFAULT_MUSIC_PATH in paths and not os.path.isdir(DEFAULT_MUSIC_PATH):
-        if os.path.isdir(FALLBACK_MUSIC_PATH) and FALLBACK_MUSIC_PATH not in paths:
-            paths.append(FALLBACK_MUSIC_PATH)
-
-    return paths
+def stop_media(logging_enabled: bool = True) -> bool:
+    """Stoppt laufende Musik- oder Podcast-Wiedergabe sauber."""
+    global current_media_proc, current_playback_type
+    if current_media_proc is not None:
+        stop_proc(current_media_proc)
+        current_media_proc = None
+        current_playback_type = None
+        log("Medienwiedergabe gestoppt.", enabled=logging_enabled)
+        return True
+    return False
 
 
-def play_random_media_from_dirs(
-    directories: List[str], media_type: str, logging_enabled: bool = True
+def _play_audio_file_background(
+    file_path: str, playback_type: str, logging_enabled: bool = True
 ) -> bool:
-    """Sammelt Audio-Dateien aus allen existierenden Verzeichnissen und spielt eine zufällig ab."""
-    global current_music_proc
+    """Startet eine Audio- oder Podcast-Datei im Hintergrund."""
+    global current_media_proc, current_playback_type
 
-    existing_dirs = [d for d in directories if d and os.path.isdir(d)]
-    if not existing_dirs:
+    if not file_path or not os.path.exists(file_path):
+        return False
+
+    stop_media(logging_enabled=logging_enabled)
+
+    player_cmd: Optional[List[str]] = None
+    if shutil.which("mpg123"):
+        player_cmd = ["mpg123", "-q", file_path]
+    elif shutil.which("ffplay"):
+        player_cmd = ["ffplay", "-nodisp", "-autoexit", "-loglevel", "quiet", file_path]
+    elif shutil.which("cvlc"):
+        player_cmd = ["cvlc", "--play-and-exit", "--quiet", file_path]
+    elif shutil.which("paplay"):
+        player_cmd = ["paplay", file_path]
+
+    if not player_cmd:
         log(
-            f"{media_type}-Ordner nicht gefunden: {', '.join(directories)}",
+            "Kein Audioplayer (mpg123/ffplay/cvlc/paplay) gefunden.",
             enabled=logging_enabled,
         )
         return False
-
-    files: List[str] = []
-    for directory in existing_dirs:
-        for root_dir, _, filenames in os.walk(directory):
-            for fn in filenames:
-                if fn.lower().endswith((".mp3", ".wav", ".ogg", ".flac", ".m4a")):
-                    files.append(os.path.join(root_dir, fn))
-
-    if not files:
-        log(
-            f"Keine Audio-Dateien gefunden in: {', '.join(existing_dirs)}",
-            enabled=logging_enabled,
-        )
-        return False
-
-    pick = random.choice(files)
-    log(f"Spiele {media_type}: {pick}", enabled=logging_enabled)
 
     try:
-        proc = start_audio_process(pick)
-        if proc is not None:
-            current_music_proc = proc
-            return True
-    except Exception as e:
-        log(
-            f"Fehler beim Starten der Wiedergabe für {media_type}: {e}",
-            enabled=logging_enabled,
+        proc = subprocess.Popen(
+            player_cmd,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
         )
-
-    return False
+        current_media_proc = proc
+        current_playback_type = playback_type
+        log(f"Spiele {playback_type}: {file_path}", enabled=logging_enabled)
+        return True
+    except Exception as e:
+        log(f"Fehler beim Abspielen von '{file_path}': {e}", enabled=logging_enabled)
+        return False
 
 
 def play_random_music(
     config_provider: Callable[[], dict], logging_enabled: bool = True
 ) -> bool:
-    """Wählt eine zufällige Audiodatei aus den konfigurierten Musikpfaden und spielt sie ab."""
-    global current_playback_type
-    current_playback_type = "music"
-    music_dirs = get_configured_music_paths(config_provider)
-    return play_random_media_from_dirs(
-        music_dirs, "Musik", logging_enabled=logging_enabled
+    """Sucht in konfigurierten Musikpfaden und spielt einen zufälligen Titel ab."""
+    cfg = config_provider() if callable(config_provider) else {}
+    paths = cfg.get("music_paths") or [DEFAULT_MUSIC_PATH, FALLBACK_MUSIC_PATH]
+
+    audio_files: List[str] = []
+    exts = ("*.mp3", "*.ogg", "*.wav", "*.flac", "*.m4a")
+    for base in paths:
+        exp = os.path.abspath(os.path.expanduser(str(base)))
+        if os.path.isdir(exp):
+            for ext in exts:
+                audio_files.extend(
+                    glob.glob(os.path.join(exp, "**", ext), recursive=True)
+                )
+
+    if not audio_files:
+        msg = "Keine Musikdateien in den konfigurierten Ordnern gefunden."
+        log(msg, enabled=logging_enabled)
+        speak(msg, tts_enabled=True, logging_enabled=logging_enabled)
+        return False
+
+    chosen = random.choice(audio_files)
+    return _play_audio_file_background(
+        chosen, playback_type="music", logging_enabled=logging_enabled
     )
 
 
 def play_random_podcast(logging_enabled: bool = True) -> bool:
-    """Wählt eine zufällige Audiodatei aus `PODCAST_DIR` und spielt sie ab."""
-    global current_playback_type
-    current_playback_type = "podcast"
-    return play_random_media_from_dirs(
-        [PODCAST_DIR], "Podcast", logging_enabled=logging_enabled
+    """Sucht im Podcast-Verzeichnis und spielt eine zufällige Folge ab."""
+    pod_dir = os.path.abspath(os.path.expanduser(PODCAST_DIR))
+    audio_files: List[str] = []
+    if os.path.isdir(pod_dir):
+        for ext in ("*.mp3", "*.ogg", "*.wav", "*.m4a"):
+            audio_files.extend(
+                glob.glob(os.path.join(pod_dir, "**", ext), recursive=True)
+            )
+
+    if not audio_files:
+        msg = f"Keine Podcast-Folgen in {pod_dir} gefunden."
+        log(msg, enabled=logging_enabled)
+        speak(msg, tts_enabled=True, logging_enabled=logging_enabled)
+        return False
+
+    chosen = random.choice(audio_files)
+    return _play_audio_file_background(
+        chosen, playback_type="podcast", logging_enabled=logging_enabled
     )
 
 
-def stop_media(logging_enabled: bool = True) -> bool:
-    """Stoppt aktuell laufende Wiedergabe (Musik/Podcast)."""
-    global current_music_proc, current_playback_type
-    if current_music_proc is None:
-        log("Keine aktive Wiedergabe zu stoppen", enabled=logging_enabled)
-        return False
-    try:
-        stop_proc(current_music_proc)
-        current_music_proc = None
-        current_playback_type = None
-        log("Wiedergabe gestoppt", enabled=logging_enabled)
-        return True
-    except Exception as e:
-        log(f"Fehler beim Stoppen der Wiedergabe: {e}", enabled=logging_enabled)
-        return False
+def play_sound_file(sound_file: str) -> None:
+    """Spielt einen kurzen Signalton ab."""
+    if not sound_file or not os.path.exists(sound_file):
+        return
+    if shutil.which("aplay"):
+        subprocess.run(
+            ["aplay", "-q", sound_file],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    elif shutil.which("paplay"):
+        subprocess.run(
+            ["paplay", sound_file],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )

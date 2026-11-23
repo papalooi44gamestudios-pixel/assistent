@@ -20,6 +20,11 @@ DEFAULT_OLLAMA_HOST = "http://127.0.0.1:11434"
 DEFAULT_OLLAMA_MODEL = "qwen3.5:9b"
 DEFAULT_WAKEWORDS: List[str] = ["hey computer"]
 
+DEFAULT_PIPER_MODEL = os.environ.get(
+    "PIPER_MODEL",
+    os.path.join(BASE_DIR, "models", "piper", "de_DE-thorsten-medium.onnx"),
+)
+
 DEFAULT_AGENT_INSTRUCTIONS = """# Agent-Anweisungen
 
 - Antworte immer auf Deutsch, klar, direkt und ohne Füllwörter.
@@ -75,6 +80,7 @@ def get_default_config() -> Dict[str, Any]:
         "debug_mode": False,
         "tts_enabled": True,
         "logging_enabled": True,
+        "piper_model": DEFAULT_PIPER_MODEL,
         "ollama_model": DEFAULT_OLLAMA_MODEL,
         "ollama_host": DEFAULT_OLLAMA_HOST,
         "agent_file": "agent.md",
